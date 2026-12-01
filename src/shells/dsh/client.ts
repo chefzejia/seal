@@ -57,6 +57,7 @@ import {
   outlineFilterCounts,
   reconcileOutlineSaveResult,
   reconcileOutlineServerPayload,
+  resolveOutlinePrimaryAction,
   runOutlineConfirmFlow,
   unbindEvidenceFromNode,
   type OutlineKbRecordSummary,
@@ -2022,10 +2023,13 @@ currentWindow.__ModuleLoader__.load({
             confirmedAt: view.confirmedAt,
             ...view.summary,
           });
-          const canConfirm =
-            view.kind === "value" &&
-            view.summary.includedNodes > 0 &&
-            view.confirmationStatus !== "confirmed";
+          const primaryAction = resolveOutlinePrimaryAction({
+            kind: view.kind,
+            includedNodes: view.summary.includedNodes,
+            confirmationStatus: view.confirmationStatus,
+            hasDrafts: props.hasDrafts,
+            surface: "quick_tab",
+          });
           const executeConfirm = () =>
             action.run(async () => {
               const res = await api<{
@@ -2188,7 +2192,7 @@ currentWindow.__ModuleLoader__.load({
                 },
                 t("outlineOpenFull"),
               ),
-              canConfirm &&
+              primaryAction &&
                 h(
                   "button",
                   {
@@ -2196,7 +2200,10 @@ currentWindow.__ModuleLoader__.load({
                     className: "seal-btn-primary seal-btn-sm",
                     disabled: action.busy || props.dirty,
                     onClick: () => {
-                      if (view.summary.missingMaterials > 0) {
+                      if (
+                        primaryAction.warnMissingMaterials &&
+                        view.summary.missingMaterials > 0
+                      ) {
                         setConfirmMissing(true);
                       } else {
                         void executeConfirm();
@@ -2204,9 +2211,11 @@ currentWindow.__ModuleLoader__.load({
                     },
                   },
                   t(
-                    props.hasDrafts
+                    primaryAction.mode === "reconfirm"
                       ? "outlineReconfirm"
-                      : "outlineConfirmStart",
+                      : primaryAction.mode === "start_draft"
+                        ? "outlineStartDraft"
+                        : "outlineConfirmStart",
                   ),
                 ),
             ),
@@ -6130,27 +6139,42 @@ currentWindow.__ModuleLoader__.load({
                   },
                   t("outlineSave"),
                 ),
-                h(
-                  "button",
-                  {
-                    type: "button",
-                    className: "seal-btn-primary seal-btn-sm",
-                    disabled:
-                      action.busy || liveView.summary.includedNodes === 0,
-                    onClick: () => {
-                      if (liveView.summary.missingMaterials > 0) {
-                        setConfirmMissing(true);
-                      } else {
-                        void executeConfirmOutline();
-                      }
+                (() => {
+                  const fullPrimaryAction = resolveOutlinePrimaryAction({
+                    kind: liveView.kind,
+                    includedNodes: liveView.summary.includedNodes,
+                    confirmationStatus: liveView.confirmationStatus,
+                    hasDrafts: payload.project.drafts.length > 0,
+                    surface: "full_editor",
+                    isDirty,
+                  });
+                  return h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "seal-btn-primary seal-btn-sm",
+                      disabled: action.busy || !fullPrimaryAction,
+                      onClick: () => {
+                        if (
+                          fullPrimaryAction?.warnMissingMaterials &&
+                          liveView.summary.missingMaterials > 0
+                        ) {
+                          setConfirmMissing(true);
+                        } else {
+                          void executeConfirmOutline();
+                        }
+                      },
                     },
-                  },
-                  t(
-                    payload.project.drafts.length > 0
-                      ? "outlineReconfirm"
-                      : "outlineConfirmStart",
-                  ),
-                ),
+                    t(
+                      fullPrimaryAction?.mode === "start_draft"
+                        ? "outlineStartDraft"
+                        : fullPrimaryAction?.mode === "reconfirm" ||
+                            payload.project.drafts.length > 0
+                          ? "outlineReconfirm"
+                          : "outlineConfirmStart",
+                    ),
+                  );
+                })(),
               ),
             ),
             conflictError &&

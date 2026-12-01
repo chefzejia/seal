@@ -924,3 +924,39 @@ export async function runOutlineConfirmFlow(
   }
   return confirmed;
 }
+
+export type OutlinePrimaryActionMode =
+  | "confirm_and_draft"
+  | "start_draft"
+  | "reconfirm";
+
+export interface OutlinePrimaryAction {
+  mode: OutlinePrimaryActionMode;
+  warnMissingMaterials: boolean;
+}
+
+/** Determine the primary confirm/generate CTA state across quick tab and full editor surfaces. */
+export function resolveOutlinePrimaryAction(input: {
+  kind: OutlineViewModel["kind"];
+  includedNodes: number;
+  confirmationStatus: OutlineConfirmationStatus;
+  hasDrafts: boolean;
+  surface: "quick_tab" | "full_editor";
+  isDirty?: boolean;
+}): OutlinePrimaryAction | null {
+  if (input.kind !== "value" || input.includedNodes <= 0) return null;
+  const effectivelyConfirmed =
+    input.confirmationStatus === "confirmed" && !input.isDirty;
+  if (effectivelyConfirmed) {
+    if (!input.hasDrafts) {
+      return { mode: "start_draft", warnMissingMaterials: false };
+    }
+    return input.surface === "full_editor"
+      ? { mode: "reconfirm", warnMissingMaterials: false }
+      : null;
+  }
+  return {
+    mode: input.hasDrafts ? "reconfirm" : "confirm_and_draft",
+    warnMissingMaterials: true,
+  };
+}

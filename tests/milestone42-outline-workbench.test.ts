@@ -34,6 +34,7 @@ import {
   createOutlineNodeId,
   outlineFilterCounts,
   reconcileOutlineServerPayload,
+  resolveOutlinePrimaryAction,
   unbindEvidenceFromNode,
 } from "../src/workbench/outline.js";
 import { zh, en } from "../src/shells/dsh/client-locale.js";
@@ -2097,4 +2098,119 @@ test("GPT R2 regressions: authored node with image-bearing KB material fails C17
     directAfterDelete.projectCounts.C05 > 0,
     "Deleting physical KB material image file must fail closed in C05 even in direct mode without outline",
   );
+});
+
+test("resolveOutlinePrimaryAction shows 1-click Start drafting when confirmed without drafts and aligns quick_tab + full_editor + locales", () => {
+  // Missing / error / empty outline -> no primary action
+  for (const kind of ["missing", "error"] as const) {
+    assert.equal(
+      resolveOutlinePrimaryAction({
+        kind,
+        includedNodes: 5,
+        confirmationStatus: "confirmed",
+        hasDrafts: false,
+        surface: "quick_tab",
+      }),
+      null,
+    );
+  }
+  assert.equal(
+    resolveOutlinePrimaryAction({
+      kind: "value",
+      includedNodes: 0,
+      confirmationStatus: "confirmed",
+      hasDrafts: false,
+      surface: "full_editor",
+    }),
+    null,
+  );
+
+  // Confirmed + no drafts -> direct start_draft without missing-material nag on BOTH surfaces
+  for (const surface of ["quick_tab", "full_editor"] as const) {
+    assert.deepEqual(
+      resolveOutlinePrimaryAction({
+        kind: "value",
+        includedNodes: 55,
+        confirmationStatus: "confirmed",
+        hasDrafts: false,
+        surface,
+        isDirty: false,
+      }),
+      { mode: "start_draft", warnMissingMaterials: false },
+    );
+  }
+
+  // Confirmed + already has drafts -> hidden in quick_tab, optional reconfirm in full_editor (without warning)
+  assert.equal(
+    resolveOutlinePrimaryAction({
+      kind: "value",
+      includedNodes: 55,
+      confirmationStatus: "confirmed",
+      hasDrafts: true,
+      surface: "quick_tab",
+    }),
+    null,
+  );
+  assert.deepEqual(
+    resolveOutlinePrimaryAction({
+      kind: "value",
+      includedNodes: 55,
+      confirmationStatus: "confirmed",
+      hasDrafts: true,
+      surface: "full_editor",
+    }),
+    { mode: "reconfirm", warnMissingMaterials: false },
+  );
+
+  // Unsaved edits in full_editor when confirmed -> treated as needing confirmation + warnMissingMaterials
+  assert.deepEqual(
+    resolveOutlinePrimaryAction({
+      kind: "value",
+      includedNodes: 55,
+      confirmationStatus: "confirmed",
+      hasDrafts: false,
+      surface: "full_editor",
+      isDirty: true,
+    }),
+    { mode: "confirm_and_draft", warnMissingMaterials: true },
+  );
+  assert.deepEqual(
+    resolveOutlinePrimaryAction({
+      kind: "value",
+      includedNodes: 55,
+      confirmationStatus: "confirmed",
+      hasDrafts: true,
+      surface: "full_editor",
+      isDirty: true,
+    }),
+    { mode: "reconfirm", warnMissingMaterials: true },
+  );
+
+  // Unconfirmed / stale / invalid_signature -> confirm_and_draft (no drafts) or reconfirm (with drafts), warning if missing materials
+  for (const confirmationStatus of ["unconfirmed", "stale", "invalid_signature"] as const) {
+    assert.deepEqual(
+      resolveOutlinePrimaryAction({
+        kind: "value",
+        includedNodes: 10,
+        confirmationStatus,
+        hasDrafts: false,
+        surface: "quick_tab",
+      }),
+      { mode: "confirm_and_draft", warnMissingMaterials: true },
+    );
+    assert.deepEqual(
+      resolveOutlinePrimaryAction({
+        kind: "value",
+        includedNodes: 10,
+        confirmationStatus,
+        hasDrafts: true,
+        surface: "quick_tab",
+      }),
+      { mode: "reconfirm", warnMissingMaterials: true },
+    );
+  }
+
+  // Locale parity for new key
+  assert.equal(zh.outlineStartDraft, "开始生成标书");
+  assert.equal(en.outlineStartDraft, "Start drafting");
 });
