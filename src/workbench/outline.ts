@@ -1,6 +1,7 @@
 import {
   canonicalOutlineDigest,
   updateOutlineNode,
+  type MandatoryKbPolicyItem,
   type OutlineConfirmationStatus,
   type OutlineConsistencyIssue,
   type OutlineDocument,
@@ -9,6 +10,8 @@ import {
   type OutlineState,
   type OutlineVolume,
 } from "../core/bid/outline.js";
+import type { KbExclusionRecord } from "../core/bid/project.js";
+import type { KbPolicy } from "../core/kb/types.js";
 import type { Requirement, RequirementsState } from "../core/bid/requirements.js";
 
 export type OutlineMaterialStatus =
@@ -31,6 +34,21 @@ export interface OutlineKbRecordSummary {
   validUntil?: string;
   number?: string;
   revision?: string;
+  policy?: KbPolicy;
+}
+
+export interface MandatoryKbStatusItem {
+  id: string;
+  kind: "record" | "material";
+  title: string;
+  policy: KbPolicy;
+  entryDigest: string;
+  eligible: boolean;
+  ineligibleReason?: string;
+  status: "bound" | "missing" | "excluded" | "ineligible";
+  boundNodeIds: string[];
+  exclusionReason?: string;
+  excludedAt?: string;
 }
 
 export interface ResolvedOutlineEvidence extends OutlineEvidenceBinding {
@@ -81,6 +99,7 @@ export type OutlineViewModel =
       rows: OutlineRowView[];
       uncoveredRequirementList: Requirement[];
       c17Issues: OutlineConsistencyIssue[];
+      mandatoryKb: MandatoryKbStatusItem[];
     }
   | {
       kind: "error";
@@ -92,6 +111,7 @@ export type OutlineViewModel =
       rows: OutlineRowView[];
       uncoveredRequirementList: Requirement[];
       c17Issues: OutlineConsistencyIssue[];
+      mandatoryKb: MandatoryKbStatusItem[];
     }
   | {
       kind: "value";
@@ -102,6 +122,7 @@ export type OutlineViewModel =
       rows: OutlineRowView[];
       uncoveredRequirementList: Requirement[];
       c17Issues: OutlineConsistencyIssue[];
+      mandatoryKb: MandatoryKbStatusItem[];
     };
 
 export type OutlineRowFilter =
@@ -180,6 +201,63 @@ export function countOutlineChanges(
   return changes;
 }
 
+/** Build mandatory-KB readiness items against enabled outline bindings and active project exclusions. */
+function buildMandatoryKbStatusList(input: {
+  mandatoryKbEntries?: readonly MandatoryKbPolicyItem[];
+  kbExclusions?: readonly KbExclusionRecord[];
+  validExcludedKbIds?: ReadonlySet<string>;
+  nodes?: readonly OutlineNode[];
+}): MandatoryKbStatusItem[] {
+  const entries = (input.mandatoryKbEntries ?? []).filter(
+    (entry) => entry.policy.inclusion === "always",
+  );
+  if (entries.length === 0) return [];
+  const boundNodeIdsByKbId = new Map<string, string[]>();
+  for (const node of input.nodes ?? []) {
+    if (!node.included) continue;
+    for (const ev of node.evidence ?? []) {
+      if (ev.source !== "kb") continue;
+      const list = boundNodeIdsByKbId.get(ev.ref) ?? [];
+      if (!list.includes(node.id)) list.push(node.id);
+      boundNodeIdsByKbId.set(ev.ref, list);
+    }
+  }
+  const activeExclusionsByKbId = new Map<string, KbExclusionRecord>();
+  for (const rec of input.kbExclusions ?? []) {
+    if (rec && typeof rec.kbId === "string") {
+      activeExclusionsByKbId.set(rec.kbId, rec);
+    }
+  }
+  return entries.map((entry) => {
+    const boundNodeIds = boundNodeIdsByKbId.get(entry.id) ?? [];
+    const exclusion = input.validExcludedKbIds?.has(entry.id)
+      ? activeExclusionsByKbId.get(entry.id)
+      : undefined;
+    const status: MandatoryKbStatusItem["status"] =
+      boundNodeIds.length > 0
+        ? "bound"
+        : exclusion
+          ? "excluded"
+          : !entry.eligible
+            ? "ineligible"
+            : "missing";
+    return {
+      id: entry.id,
+      kind: entry.kind,
+      title: entry.title,
+      policy: entry.policy,
+      entryDigest: entry.entryDigest,
+      eligible: entry.eligible,
+      ...(entry.ineligibleReason ? { ineligibleReason: entry.ineligibleReason } : {}),
+      status,
+      boundNodeIds,
+      ...(status === "excluded" && exclusion
+        ? { exclusionReason: exclusion.reason, excludedAt: exclusion.excludedAt }
+        : {}),
+    };
+  });
+}
+
 /** Build the pure UI projection for both the right-pane outline summary and full-width editor. */
 export function buildOutlineView(input: {
   outlineState: OutlineState;
@@ -190,11 +268,21 @@ export function buildOutlineView(input: {
   kbRecords?: readonly OutlineKbRecordSummary[];
   materials?: readonly string[];
   c17Issues?: readonly OutlineConsistencyIssue[];
+  mandatoryKbEntries?: readonly MandatoryKbPolicyItem[];
+  kbExclusions?: readonly KbExclusionRecord[];
+  validExcludedKbIds?: ReadonlySet<string>;
 }): OutlineViewModel {
   const c17Issues = [...(input.c17Issues ?? [])];
   const confirmedAt = input.confirmedAt ?? null;
   const requirementItems =
     input.requirements?.kind === "value" ? input.requirements.items : [];
+  const mandatoryKb = buildMandatoryKbStatusList({
+    mandatoryKbEntries: input.mandatoryKbEntries,
+    kbExclusions: input.kbExclusions,
+    validExcludedKbIds: input.validExcludedKbIds,
+    nodes:
+      input.outlineState.kind === "value" ? input.outlineState.outline.nodes : [],
+  });
 
   if (input.outlineState.kind === "missing") {
     const uncovered = requirementItems.filter((item) => item.mustRespond);
@@ -210,6 +298,7 @@ export function buildOutlineView(input: {
       rows: [],
       uncoveredRequirementList: uncovered,
       c17Issues,
+      mandatoryKb,
     };
   }
 
@@ -228,6 +317,7 @@ export function buildOutlineView(input: {
       rows: [],
       uncoveredRequirementList: uncovered,
       c17Issues,
+      mandatoryKb,
     };
   }
 
@@ -407,6 +497,7 @@ export function buildOutlineView(input: {
     rows,
     uncoveredRequirementList,
     c17Issues,
+    mandatoryKb,
   };
 }
 

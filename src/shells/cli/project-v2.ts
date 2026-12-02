@@ -640,6 +640,7 @@ async function loadFactContext(
           ...(typeof record.fields.number === "string" && record.fields.number
             ? { number: record.fields.number }
             : {}),
+          policy,
           revision: sha256Hex(JSON.stringify(entryForRevision)),
         });
       }
@@ -678,6 +679,7 @@ async function loadFactContext(
             ? { type: material.fields.type }
             : {}),
           verified: true,
+          policy,
           hasFiles,
           ...(files.length > 0 ? { files } : {}),
         });
@@ -1593,6 +1595,9 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     kbRecords: loaded.kbRecords,
     materials,
     c17Issues: outlineResults,
+    mandatoryKbEntries: loaded.mandatoryKbEntries,
+    kbExclusions: ledger.kbExclusions ?? [],
+    validExcludedKbIds: kbExclusions.validIds,
   });
   const validCoverageMarks: CoverageMark[] = [];
   const expiredCoverageIds = new Set<string>();

@@ -12,7 +12,11 @@ import {
 import { serializedProject } from "../cli/project-operations.js";
 import { runKnowledgeBase } from "../cli/kb.js";
 import { KnowledgeBase } from "../../core/kb/index.js";
-import type { KbKind } from "../../core/kb/types.js";
+import type {
+  KbInclusionPolicy,
+  KbKind,
+  KbReuseMode,
+} from "../../core/kb/types.js";
 import {
   assertKnowledgeBaseTree,
   knowledgeBasesRoot,
@@ -34,7 +38,9 @@ import { requirementCoverageDigest } from "../../core/bid/requirements.js";
 import {
   assertLockedTemplateTransitions,
   confirmOutline,
+  excludeMandatoryKbEntry,
   isSafeMaterialPath,
+  restoreMandatoryKbEntry,
   validateOutlineInput,
   type OutlineEvidenceBinding,
 } from "../../core/bid/outline.js";
@@ -1187,6 +1193,9 @@ export class WorkbenchHost {
       kbRecords: snapshot.kbRecords,
       materials: snapshot.materials,
       c17Issues: snapshot.outlineResults,
+      mandatoryKbEntries: snapshot.mandatoryKbEntries,
+      kbExclusions: snapshot.ledger.kbExclusions ?? [],
+      validExcludedKbIds: snapshot.kbExclusions.validIds,
     });
     const projectStamp = await this.computeProjectStamp(root);
     return {
@@ -1202,6 +1211,14 @@ export class WorkbenchHost {
       kbRecords: snapshot.kbRecords,
       materials: snapshot.materials,
       requirements: snapshot.requirements,
+      mandatoryKbEntries: snapshot.mandatoryKbEntries,
+      kbExclusions: (snapshot.ledger.kbExclusions ?? []).filter(
+        (record) =>
+          record &&
+          typeof record.kbId === "string" &&
+          snapshot.kbExclusions.validIds.has(record.kbId),
+      ),
+      validExcludedKbIds: [...snapshot.kbExclusions.validIds],
     };
   }
 
@@ -1884,6 +1901,145 @@ export class WorkbenchHost {
     });
   }
 
+  async outlineExcludeKb(input: Record<string, unknown>) {
+    const forbidden = [
+      "signature",
+      "authorization",
+      "entryDigest",
+      "excludedAt",
+      "kind",
+    ];
+    for (const key of Object.keys(input)) {
+      if (forbidden.includes(key) || key.startsWith("__seal")) {
+        throw new Error(
+          "知识库必放项排除只能由宿主读取条目摘要并签名，客户端不得传入签名或摘要字段",
+        );
+      }
+    }
+    const id = identifier(input.projectId);
+    const root = await this.projectRoot(id);
+    const expectedRevision = required(
+      input.expectedRevision ?? input.revision,
+      "修订版本",
+    );
+    const kbId = required(input.kbId, "知识库条目编号").trim();
+    const reason = required(input.reason, "排除原因").trim();
+    if (reason.length > 300) {
+      throw new Error("排除原因长度不能超过 300 字");
+    }
+    return serializedProject(root, async () => {
+      const snapshot = await readProjectSnapshot(this.host, root);
+      if (snapshot.revision !== expectedRevision) {
+        throw new Error(
+          "版本冲突：大纲、草稿或资料已变化。请刷新后重试。",
+        );
+      }
+      if (!snapshot.secret || !snapshot.ledger.integrity) {
+        throw new Error("台账或授权密钥无法核验");
+      }
+      const target = snapshot.mandatoryKbEntries.find((item) => item.id === kbId);
+      if (!target) {
+        throw new Error("该条目当前不在「必须放入」清单中");
+      }
+      if (snapshot.outline.kind === "value") {
+        const boundNode = snapshot.outline.outline.nodes.find(
+          (node) =>
+            node.included &&
+            (node.evidence ?? []).some(
+              (ev) => ev.source === "kb" && ev.ref === kbId,
+            ),
+        );
+        if (boundNode) {
+          throw new Error(
+            `该必放条目已挂载到启用章节「${boundNode.title}」，请先在大纲中解除绑定并保存后再标为本标不用`,
+          );
+        }
+      }
+      const ledger = structuredClone(snapshot.ledger);
+      await excludeMandatoryKbEntry(
+        ledger,
+        {
+          kbId: target.id,
+          kind: target.kind,
+          entryDigest: target.entryDigest,
+          reason,
+        },
+        {
+          root,
+          vaultId: snapshot.project.vaultId,
+          deadline: snapshot.project.deadline,
+        },
+        snapshot.secret,
+        new Date().toISOString(),
+      );
+      await sealLedger(ledger, root, snapshot.secret);
+      await this.host.writeFiles!([
+        {
+          path: path.join(root, "ledger.json"),
+          data: encoder.encode(JSON.stringify(ledger, null, 2)),
+        },
+        {
+          path: snapshot.anchor.path,
+          data: encoder.encode(JSON.stringify(ledger.integrity)),
+        },
+      ]);
+      return this.readOutlineGetUnlocked(root, id);
+    });
+  }
+
+  async outlineRestoreKb(input: Record<string, unknown>) {
+    const forbidden = [
+      "signature",
+      "authorization",
+      "entryDigest",
+      "excludedAt",
+      "kind",
+      "reason",
+    ];
+    for (const key of Object.keys(input)) {
+      if (forbidden.includes(key) || key.startsWith("__seal")) {
+        throw new Error(
+          "恢复知识库必放项不允许客户端传入签名、摘要或内部字段",
+        );
+      }
+    }
+    const id = identifier(input.projectId);
+    const root = await this.projectRoot(id);
+    const expectedRevision = required(
+      input.expectedRevision ?? input.revision,
+      "修订版本",
+    );
+    const kbId = required(input.kbId, "知识库条目编号").trim();
+    return serializedProject(root, async () => {
+      const snapshot = await readProjectSnapshot(this.host, root);
+      if (snapshot.revision !== expectedRevision) {
+        throw new Error(
+          "版本冲突：大纲、草稿或资料已变化。请刷新后重试。",
+        );
+      }
+      if (!snapshot.secret || !snapshot.ledger.integrity) {
+        throw new Error("台账或授权密钥无法核验");
+      }
+      const ledger = structuredClone(snapshot.ledger);
+      const restored = restoreMandatoryKbEntry(ledger, kbId);
+      if (!restored) {
+        throw new Error("该条目当前未被排除");
+      }
+      await sealLedger(ledger, root, snapshot.secret);
+      await this.host.writeFiles!([
+        {
+          path: path.join(root, "ledger.json"),
+          data: encoder.encode(JSON.stringify(ledger, null, 2)),
+        },
+        {
+          path: snapshot.anchor.path,
+          data: encoder.encode(JSON.stringify(ledger.integrity)),
+        },
+      ]);
+      return this.readOutlineGetUnlocked(root, id);
+    });
+  }
+
   private async listVaultMaterials(kb: KnowledgeBase, vaultId: string) {
     if (!this.host.listFiles) throw new Error("宿主资料枚举能力不可用");
     const materialsDir = path.join(kb.vaultRoot(vaultId), "materials");
@@ -1940,6 +2096,10 @@ export class WorkbenchHost {
             typeof input.validity === "string" ? input.validity : undefined,
           verified:
             typeof input.verified === "string" ? input.verified : undefined,
+          inclusion:
+            typeof input.inclusion === "string" ? input.inclusion : undefined,
+          reuseMode:
+            typeof input.reuseMode === "string" ? input.reuseMode : undefined,
           offset: input.offset === undefined ? 0 : Number(input.offset),
           issueOffset:
             input.issueOffset === undefined ? 0 : Number(input.issueOffset),
@@ -2026,6 +2186,57 @@ export class WorkbenchHost {
         }
         return kb.save(vaultId, { ...data, fields: sanitizedFields }, "human");
       });
+    if (action === "set_policy") {
+      const kind = required(input.kind, "资料类型") as KbKind;
+      if (kind !== "record" && kind !== "material") {
+        throw new Error("只能设置证据记录或写作素材的策略");
+      }
+      const id = required(input.id, "资料编号");
+      const revision = required(input.revision, "修订版本");
+      const rawPolicy = input.policy;
+      if (!rawPolicy || typeof rawPolicy !== "object" || Array.isArray(rawPolicy)) {
+        throw new Error("知识库策略参数无效");
+      }
+      const policyObj = rawPolicy as Record<string, unknown>;
+      if (policyObj.inclusion !== "always" && policyObj.inclusion !== "on_demand") {
+        throw new Error("默认放入策略必须为 always 或 on_demand");
+      }
+      let reuseMode: KbReuseMode | undefined;
+      if (policyObj.reuseMode !== undefined) {
+        if (policyObj.reuseMode !== "adapt" && policyObj.reuseMode !== "verbatim") {
+          throw new Error("内容复用方式必须为 adapt 或 verbatim");
+        }
+        if (kind === "record" && policyObj.reuseMode === "verbatim") {
+          throw new Error("证据记录不支持设为原文照搬");
+        }
+        reuseMode = policyObj.reuseMode;
+      }
+      let applyWhen: string | undefined;
+      if (policyObj.applyWhen !== undefined) {
+        if (typeof policyObj.applyWhen !== "string") {
+          throw new Error("适用条件必须为文本");
+        }
+        const trimmed = policyObj.applyWhen.trim();
+        if (trimmed.length > 200) {
+          throw new Error("适用条件长度不能超过 200 字");
+        }
+        applyWhen = trimmed;
+      }
+      const nextPolicy = {
+        inclusion: policyObj.inclusion as KbInclusionPolicy,
+        ...(reuseMode !== undefined ? { reuseMode } : {}),
+        ...(applyWhen !== undefined ? { applyWhen } : {}),
+      };
+      return serializedKnowledgeBase(root, async () => {
+        const kb = new KnowledgeBase(this.host, root);
+        const current = await kb.get(vaultId, kind, id);
+        if (sha256Hex(JSON.stringify(current)) !== revision) {
+          throw new Error("版本冲突：资料已变化，请刷新后重试");
+        }
+        const updated = await kb.setPolicy(vaultId, kind, id, nextPolicy);
+        return { entry: updated, revision: sha256Hex(JSON.stringify(updated)) };
+      });
+    }
     if (action === "delete_batch") {
       const batchId = required(input.batchId, "批次");
       return serializedKnowledgeBase(root, async () =>
@@ -2305,6 +2516,8 @@ export function registerWorkbenchRoutes(
           outline_verify_kb: (input) => service.outlineVerifyKb(input),
           outline_promote_material_to_kb: (input) =>
             service.outlinePromoteMaterialToKb(input),
+          outline_exclude_kb: (input) => service.outlineExcludeKb(input),
+          outline_restore_kb: (input) => service.outlineRestoreKb(input),
           outline_confirm: (input) => service.outlineConfirm(input),
         };
         if (!handlers[operation]) throw new Error("操作不存在");

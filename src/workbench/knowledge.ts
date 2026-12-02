@@ -1,9 +1,13 @@
+import { entryPolicy } from "../core/kb/service.js";
 import type {
   HealthIssue,
   HealthReport,
   KbEntry,
+  KbPolicy,
   PendingBatchSummary,
 } from "../core/kb/types.js";
+
+export { entryPolicy };
 
 export type KnowledgeVerification =
   | "verified"
@@ -57,6 +61,7 @@ export interface KnowledgeCatalogItem {
   validity: HealthReport["records"][number]["validity"];
   verification: KnowledgeVerification;
   verified: boolean;
+  policy: KbPolicy;
   number?: string;
   validUntil?: string;
   imageCount?: number;
@@ -290,6 +295,8 @@ export function buildKnowledgeCatalog(input: {
   type?: string;
   validity?: string;
   verified?: string;
+  inclusion?: string;
+  reuseMode?: string;
   offset?: number;
   issueOffset?: number;
   limit?: number;
@@ -328,6 +335,7 @@ export function buildKnowledgeCatalog(input: {
           ? "verified"
           : "unverified") as KnowledgeVerification,
         verified: entry.verified,
+        policy: entryPolicy(entry.fields),
         ...(number ? { number } : {}),
         ...(validUntil ? { validUntil } : {}),
         imageCount: imageMeta.imageCount,
@@ -350,6 +358,7 @@ export function buildKnowledgeCatalog(input: {
         validity: "not_applicable" as const,
         verification: "not_applicable" as const,
         verified: false,
+        policy: entryPolicy(entry.fields),
         imageCount: imageMeta.imageCount,
         ...(imageMeta.firstImageIndex !== undefined
           ? { firstImageIndex: imageMeta.firstImageIndex }
@@ -364,6 +373,8 @@ export function buildKnowledgeCatalog(input: {
   const typeFilter = input.type ?? "";
   const validityFilter = input.validity ?? "";
   const verifiedFilter = input.verified ?? "";
+  const inclusionFilter = input.inclusion ?? "";
+  const reuseModeFilter = input.reuseMode ?? "";
 
   const filtered = projected.filter(
     (item) =>
@@ -371,7 +382,9 @@ export function buildKnowledgeCatalog(input: {
       (!query || item.searchText.includes(query)) &&
       (!typeFilter || item.type === typeFilter) &&
       (!validityFilter || item.validity === validityFilter) &&
-      matchesVerificationFilter(item.verification, verifiedFilter),
+      matchesVerificationFilter(item.verification, verifiedFilter) &&
+      (!inclusionFilter || item.policy.inclusion === inclusionFilter) &&
+      (!reuseModeFilter || item.policy.reuseMode === reuseModeFilter),
   );
 
   const types = [
@@ -433,6 +446,9 @@ const fieldLabels: Record<"zh" | "en", Readonly<Record<string, string>>> = {
     source: "来源",
     tags: "标签",
     files: "原件与图片",
+    inclusion: "默认放入策略",
+    reuseMode: "内容复用方式",
+    applyWhen: "适用条件",
   },
   en: {
     legalName: "Legal name",
@@ -461,6 +477,9 @@ const fieldLabels: Record<"zh" | "en", Readonly<Record<string, string>>> = {
     source: "Source",
     tags: "Tags",
     files: "Originals and images",
+    inclusion: "Inclusion policy",
+    reuseMode: "Reuse mode",
+    applyWhen: "Apply condition",
   },
 };
 
@@ -519,6 +538,8 @@ export function formatHealthIssueMessage(
         return "Evidence holder is unknown";
       case "entry_malformed":
         return "Entry could not be parsed";
+      case "policy_invalid":
+        return issue.message || "Knowledge base policy field is invalid";
       case "record_duplicate":
         return "Duplicate record with the same type and number";
       case "file_missing":
@@ -542,6 +563,8 @@ export function formatHealthIssueMessage(
       return label ? `日期字段「${label}」不是合法日历日期` : issue.message;
     case "verification_invalid":
       return label ? `字段「${label}」核实签名无效或内容已变化` : issue.message;
+    case "policy_invalid":
+      return issue.message || "知识库策略字段无效";
     default:
       return issue.message;
   }

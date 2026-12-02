@@ -16,6 +16,7 @@ import {
 import {
   buildKbClassifyPrompt,
   createInlineDeleteController,
+  entryPolicy,
   formatCandidateLocation,
   formatCandidatePreviewBody,
   formatDeleteBatchNotice,
@@ -35,6 +36,7 @@ import {
   moveOutlineNode,
   outdentOutlineNode,
   updateOutlineNode,
+  type MandatoryKbPolicyItem,
   type OutlineConfirmationStatus,
   type OutlineDocument,
   type OutlineEvidenceBinding,
@@ -42,6 +44,7 @@ import {
   type OutlineNodeKind,
   type OutlineState,
 } from "../../core/bid/outline.js";
+import type { KbExclusionRecord } from "../../core/bid/project.js";
 import type { RequirementsState } from "../../core/bid/requirements.js";
 import {
   applyOutlineDraftEdit,
@@ -117,6 +120,9 @@ type OutlineGetResponse =
       kbRecords: OutlineKbRecordSummary[];
       materials: string[];
       requirements: RequirementsState;
+      mandatoryKbEntries?: MandatoryKbPolicyItem[];
+      kbExclusions?: KbExclusionRecord[];
+      validExcludedKbIds?: string[];
     };
 type ReviewState = {
   kind: "project" | "not_project";
@@ -2128,6 +2134,18 @@ currentWindow.__ModuleLoader__.load({
                 },
                 `${t("outlineStatsUncovered")} ${view.summary.uncoveredRequirements}`,
               ),
+              (() => {
+                const unhandledMandatory = view.mandatoryKb.filter(
+                  (item) => item.status === "missing" || item.status === "ineligible",
+                ).length;
+                return unhandledMandatory > 0
+                  ? h(
+                      "span",
+                      { className: "seal-badge seal-badge-warn" },
+                      `${t("mandatoryKbUnhandledCount")} ${unhandledMandatory}`,
+                    )
+                  : null;
+              })(),
             ),
             h(
               "div",
@@ -2951,6 +2969,32 @@ currentWindow.__ModuleLoader__.load({
               `seal:buffers:kb:${props.vaultId}:${props.kind}:${props.id}`,
             ),
           );
+          const [policyInclusion, setPolicyInclusion] = React.useState<
+            "always" | "on_demand"
+          >("on_demand");
+          const [policyReuseMode, setPolicyReuseMode] = React.useState<
+            "adapt" | "verbatim"
+          >("adapt");
+          const [policyApplyWhen, setPolicyApplyWhen] = React.useState("");
+          const policySyncRef = React.useRef("");
+          const loadedEntry =
+            currentState.status === "value" ? currentState.value?.entry : null;
+          const loadedRevision =
+            currentState.status === "value"
+              ? String(currentState.value?.revision ?? "")
+              : "";
+          React.useEffect(() => {
+            if (!loadedEntry || !loadedRevision) return;
+            const syncKey = `${detailKey}:${loadedRevision}`;
+            if (policySyncRef.current === syncKey) return;
+            policySyncRef.current = syncKey;
+            const syncedPolicy = entryPolicy(loadedEntry.fields ?? {});
+            setPolicyInclusion(syncedPolicy.inclusion);
+            setPolicyReuseMode(
+              props.kind === "material" ? syncedPolicy.reuseMode : "adapt",
+            );
+            setPolicyApplyWhen(syncedPolicy.applyWhen ?? "");
+          }, [detailKey, loadedEntry, loadedRevision, props.kind]);
           if (currentState.status === "loading")
             return h(
               "p",
@@ -2975,10 +3019,38 @@ currentWindow.__ModuleLoader__.load({
             );
           }
           const { entry, revision } = currentState.value;
+          const currentPolicy = entryPolicy(entry.fields ?? {});
+          const policyDirty =
+            policyInclusion !== currentPolicy.inclusion ||
+            (props.kind === "material" &&
+              policyReuseMode !== currentPolicy.reuseMode) ||
+            policyApplyWhen.trim() !== (currentPolicy.applyWhen ?? "");
+          const savePolicy = () =>
+            action.run(async () => {
+              await api("kb", {
+                action: "set_policy",
+                vaultId: props.vaultId,
+                kind: props.kind,
+                id: props.id,
+                revision,
+                policy: {
+                  inclusion: policyInclusion,
+                  ...(props.kind === "material"
+                    ? { reuseMode: policyReuseMode }
+                    : {}),
+                  applyWhen: policyApplyWhen.trim(),
+                },
+              });
+              reloadDetail();
+              props.reload();
+            }, t("policySaved"));
           const privateNames = new Set([
             "verified",
             "verifiedAt",
             "verifiedFields",
+            "inclusion",
+            "reuseMode",
+            "applyWhen",
           ]);
           const fields: Record<string, unknown> = Object.fromEntries(
             Object.entries(entry.fields).filter(
@@ -3147,6 +3219,20 @@ currentWindow.__ModuleLoader__.load({
                   entry.fields.title ?? entry.fields.legalName ?? t("subject"),
                 ),
                 headerStatusBadge,
+                (props.kind === "record" || props.kind === "material") &&
+                  currentPolicy.inclusion === "always" &&
+                  h(
+                    "span",
+                    { className: "seal-badge seal-badge-warn" },
+                    t("badgeAlways"),
+                  ),
+                props.kind === "material" &&
+                  currentPolicy.reuseMode === "verbatim" &&
+                  h(
+                    "span",
+                    { className: "seal-badge seal-badge-info" },
+                    t("badgeVerbatim"),
+                  ),
               ),
               h(
                 "div",
@@ -3243,6 +3329,91 @@ currentWindow.__ModuleLoader__.load({
               h("p", { key: index, className: "seal-error" }, issue),
             ),
             dirty && h("p", { className: "seal-notice" }, t("dirty")),
+            (props.kind === "record" || props.kind === "material") &&
+              !editing &&
+              h(
+                "div",
+                { className: "seal-card-compact seal-stack-sm" },
+                h(
+                  "div",
+                  { className: "seal-row seal-between" },
+                  h("strong", { className: "seal-small" }, t("policySectionTitle")),
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "seal-btn-primary seal-btn-sm",
+                      disabled:
+                        action.busy || entryDelete.busy || dirty || !policyDirty,
+                      onClick: savePolicy,
+                    },
+                    t("policySave"),
+                  ),
+                ),
+                h(
+                  "div",
+                  { className: "seal-row" },
+                  h(
+                    "label",
+                    { className: "seal-stack-sm", style: { flex: "1 1 150px" } },
+                    h("span", { className: "seal-small" }, t("policyInclusionLabel")),
+                    h(
+                      "select",
+                      {
+                        value: policyInclusion,
+                        disabled: action.busy || entryDelete.busy,
+                        onChange: (event: any) =>
+                          setPolicyInclusion(
+                            event.target.value === "always"
+                              ? "always"
+                              : "on_demand",
+                          ),
+                      },
+                      h("option", { value: "on_demand" }, t("policyInclusionOnDemand")),
+                      h("option", { value: "always" }, t("policyInclusionAlways")),
+                    ),
+                  ),
+                  props.kind === "material" &&
+                    h(
+                      "label",
+                      { className: "seal-stack-sm", style: { flex: "1 1 150px" } },
+                      h(
+                        "span",
+                        { className: "seal-small" },
+                        t("policyReuseModeLabel"),
+                      ),
+                      h(
+                        "select",
+                        {
+                          value: policyReuseMode,
+                          disabled: action.busy || entryDelete.busy,
+                          onChange: (event: any) =>
+                            setPolicyReuseMode(
+                              event.target.value === "verbatim"
+                                ? "verbatim"
+                                : "adapt",
+                            ),
+                        },
+                        h("option", { value: "adapt" }, t("policyReuseAdapt")),
+                        h("option", { value: "verbatim" }, t("policyReuseVerbatim")),
+                      ),
+                    ),
+                ),
+                h(
+                  "label",
+                  { className: "seal-stack-sm" },
+                  h("span", { className: "seal-small" }, t("policyApplyWhenLabel")),
+                  h("input", {
+                    value: policyApplyWhen,
+                    maxLength: 200,
+                    disabled: action.busy || entryDelete.busy,
+                    placeholder: t("policyApplyWhenPlaceholder"),
+                    onChange: (event: any) =>
+                      setPolicyApplyWhen(String(event.target.value)),
+                  }),
+                ),
+                actionStatus(action),
+              ),
             props.kind === "subject" &&
               !hasAnySubjectValue &&
               !editing &&
@@ -3495,6 +3666,8 @@ currentWindow.__ModuleLoader__.load({
           const [type, setType] = React.useState("");
           const [validity, setValidity] = React.useState("");
           const [verified, setVerified] = React.useState("");
+          const [inclusion, setInclusion] = React.useState("");
+          const [reuseMode, setReuseMode] = React.useState("");
           const [offset, setOffset] = React.useState(0);
           const [issueOffset, setIssueOffset] = React.useState(0);
           const [detail, setDetail] = React.useState<{
@@ -3643,6 +3816,8 @@ currentWindow.__ModuleLoader__.load({
                       type: subTab === "evidence" ? type : "",
                       validity: subTab === "evidence" ? validity : "",
                       verified: subTab === "evidence" ? verified : "",
+                      inclusion: subTab === "subject" ? "" : inclusion,
+                      reuseMode: subTab === "materials" ? reuseMode : "",
                       offset,
                       issueOffset,
                     },
@@ -3657,6 +3832,8 @@ currentWindow.__ModuleLoader__.load({
               type,
               validity,
               verified,
+              inclusion,
+              reuseMode,
               offset,
               issueOffset,
               props.refreshTick,
@@ -3686,6 +3863,8 @@ currentWindow.__ModuleLoader__.load({
               setType("");
               setValidity("");
               setVerified("");
+              setInclusion("");
+              setReuseMode("");
               setOffset(0);
               setIssueOffset(0);
               setDetail(null);
@@ -3702,6 +3881,8 @@ currentWindow.__ModuleLoader__.load({
           ) =>
             navigate(() => {
               setSubTab(nextTab);
+              setInclusion("");
+              setReuseMode("");
               setOffset(0);
               setDetail(null);
               vaultDelete.reset();
@@ -4748,6 +4929,21 @@ currentWindow.__ModuleLoader__.load({
                             t("onlyUnverified"),
                           ),
                           h(
+                            "button",
+                            {
+                              type: "button",
+                              className: `seal-section-chip`,
+                              "aria-pressed": inclusion === "always",
+                              onClick: () => {
+                                setInclusion((value) =>
+                                  value === "always" ? "" : "always",
+                                );
+                                setOffset(0);
+                              },
+                            },
+                            t("onlyAlways"),
+                          ),
+                          h(
                             "select",
                             {
                               className: "seal-toolbar-select",
@@ -4922,6 +5118,15 @@ currentWindow.__ModuleLoader__.load({
                                           },
                                           `${item.imageCount} ${t("imagesCount")}`,
                                         ),
+                                      item.policy?.inclusion === "always" &&
+                                        h(
+                                          "span",
+                                          {
+                                            className:
+                                              "seal-badge seal-badge-warn",
+                                          },
+                                          t("badgeAlways"),
+                                        ),
                                     ),
                                   ),
                                 );
@@ -5019,6 +5224,36 @@ currentWindow.__ModuleLoader__.load({
                                 setOffset(0);
                               },
                             }),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "seal-section-chip",
+                                "aria-pressed": inclusion === "always",
+                                onClick: () => {
+                                  setInclusion((value) =>
+                                    value === "always" ? "" : "always",
+                                  );
+                                  setOffset(0);
+                                },
+                              },
+                              t("onlyAlways"),
+                            ),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "seal-section-chip",
+                                "aria-pressed": reuseMode === "verbatim",
+                                onClick: () => {
+                                  setReuseMode((value) =>
+                                    value === "verbatim" ? "" : "verbatim",
+                                  );
+                                  setOffset(0);
+                                },
+                              },
+                              t("onlyVerbatim"),
+                            ),
                           ),
                           !catalog.items.length
                             ? h("p", { className: "seal-muted" }, t("empty"))
@@ -5068,6 +5303,24 @@ currentWindow.__ModuleLoader__.load({
                                                   "seal-badge seal-badge-info",
                                               },
                                               `${item.imageCount} ${t("imagesCount")}`,
+                                            ),
+                                          item.policy?.inclusion === "always" &&
+                                            h(
+                                              "span",
+                                              {
+                                                className:
+                                                  "seal-badge seal-badge-warn",
+                                              },
+                                              t("badgeAlways"),
+                                            ),
+                                          item.policy?.reuseMode === "verbatim" &&
+                                            h(
+                                              "span",
+                                              {
+                                                className:
+                                                  "seal-badge seal-badge-info",
+                                              },
+                                              t("badgeVerbatim"),
                                             ),
                                         ),
                                       ),
@@ -5277,6 +5530,15 @@ currentWindow.__ModuleLoader__.load({
           const [kbRecordsOverride, setKbRecordsOverride] = React.useState<
             OutlineKbRecordSummary[] | null
           >(null);
+          const [mandatoryOverride, setMandatoryOverride] = React.useState<{
+            mandatoryKbEntries: MandatoryKbPolicyItem[];
+            kbExclusions: KbExclusionRecord[];
+            validExcludedKbIds: string[];
+          } | null>(null);
+          const [excludingKbId, setExcludingKbId] = React.useState<string | null>(
+            null,
+          );
+          const [excludeReason, setExcludeReason] = React.useState("");
           const [uploadFiles, setUploadFiles] = React.useState<
             Array<{ path: string; name: string }>
           >([]);
@@ -5345,6 +5607,9 @@ currentWindow.__ModuleLoader__.load({
             syncedEditSeqRef.current = localEditSeqRef.current;
             forceSyncRef.current = false;
             setKbRecordsOverride(nextPayload.kbRecords);
+            setMandatoryOverride(null);
+            setExcludingKbId(null);
+            setExcludeReason("");
             if (nextPayload.outline.kind === "value") {
               setBaselineOutline(nextPayload.outline.outline);
               setDraftOutline(nextPayload.outline.outline);
@@ -5398,6 +5663,7 @@ currentWindow.__ModuleLoader__.load({
               return;
             }
             setKbRecordsOverride(payload.kbRecords);
+            setMandatoryOverride(null);
             const reconciled = reconcileOutlineServerPayload({
               current: editorStateRef.current,
               incoming: payload,
@@ -5643,6 +5909,17 @@ currentWindow.__ModuleLoader__.load({
           }
 
           const activeKbRecords = kbRecordsOverride ?? payload.kbRecords;
+          const activeMandatoryEntries =
+            mandatoryOverride?.mandatoryKbEntries ??
+            payload.mandatoryKbEntries ??
+            [];
+          const activeKbExclusions =
+            mandatoryOverride?.kbExclusions ?? payload.kbExclusions ?? [];
+          const activeValidExcludedKbIds = new Set(
+            mandatoryOverride?.validExcludedKbIds ??
+              payload.validExcludedKbIds ??
+              [],
+          );
           const liveConfirmationStatus: OutlineConfirmationStatus =
             isDirty && payload.view.confirmationStatus === "confirmed"
               ? "stale"
@@ -5659,6 +5936,9 @@ currentWindow.__ModuleLoader__.load({
             kbRecords: activeKbRecords,
             materials: payload.materials,
             c17Issues: payload.view.c17Issues,
+            mandatoryKbEntries: activeMandatoryEntries,
+            kbExclusions: activeKbExclusions,
+            validExcludedKbIds: activeValidExcludedKbIds,
           });
           const volumeName = draftOutline.volumes.some(
             (v) => v.name === activeVolume,
@@ -5902,6 +6182,59 @@ currentWindow.__ModuleLoader__.load({
               }
               props.onReloadOverview();
             }, t("outlineKbVerifiedNotice"));
+
+          const runMandatoryKbAction = (
+            op: "outline_exclude_kb" | "outline_restore_kb",
+            kbId: string,
+            reason?: string,
+          ) =>
+            action.run(
+              async () => {
+                const sentSeq = localEditSeqRef.current;
+                const res = await api<
+                  Extract<OutlineGetResponse, { projectKind: "project" }>
+                >(op, {
+                  projectId: props.projectId,
+                  expectedRevision: editorStateRef.current.serverRevision,
+                  kbId,
+                  ...(reason !== undefined ? { reason } : {}),
+                });
+                const reconciled = reconcileOutlineServerPayload({
+                  current: editorStateRef.current,
+                  incoming: res,
+                  sentSeq,
+                  currentSeq: localEditSeqRef.current,
+                  isDirtyNow: editorStateRef.current.isDirty,
+                  serverMutatedOutline: false,
+                  conflictMessage: t("outlineConflictBanner"),
+                });
+                if (reconciled.action === "sync_all") {
+                  syncFromPayload(res);
+                } else if (reconciled.action === "keep_draft_advance_rev") {
+                  setServerRevision(reconciled.state.serverRevision);
+                  editorStateRef.current = {
+                    ...editorStateRef.current,
+                    serverRevision: reconciled.state.serverRevision,
+                  };
+                  loadedRevisionRef.current = res.revision;
+                } else {
+                  setConflictError(reconciled.state.conflictError);
+                }
+                setKbRecordsOverride(res.kbRecords);
+                setMandatoryOverride({
+                  mandatoryKbEntries: res.mandatoryKbEntries ?? [],
+                  kbExclusions: res.kbExclusions ?? [],
+                  validExcludedKbIds: res.validExcludedKbIds ?? [],
+                });
+                setExcludingKbId(null);
+                setExcludeReason("");
+                props.onReloadOverview();
+                resource.reload();
+              },
+              op === "outline_exclude_kb"
+                ? t("mandatoryKbExcludedToast")
+                : t("mandatoryKbRestored"),
+            );
 
           const handleUploadMaterial = (nodeId: string, defaultTitle?: string) =>
             action.run(async () => {
@@ -6343,6 +6676,179 @@ currentWindow.__ModuleLoader__.load({
               ),
             ),
             actionStatus(action),
+            liveView.mandatoryKb.length > 0 &&
+              (() => {
+                const unhandledCount = liveView.mandatoryKb.filter(
+                  (item) =>
+                    item.status === "missing" || item.status === "ineligible",
+                ).length;
+                return h(
+                  "section",
+                  { className: "seal-card seal-stack-sm" },
+                  h(
+                    "div",
+                    { className: "seal-row seal-between" },
+                    h("strong", null, t("mandatoryKbTitle")),
+                    h(
+                      "span",
+                      {
+                        className: `seal-badge ${unhandledCount > 0 ? "seal-badge-warn" : "seal-badge-ok"}`,
+                      },
+                      unhandledCount > 0
+                        ? `${t("mandatoryKbUnhandledCount")} ${unhandledCount}`
+                        : t("mandatoryKbAllHandled"),
+                    ),
+                  ),
+                  h(
+                    "div",
+                    { className: "seal-stack-sm" },
+                    ...liveView.mandatoryKb.map((item) => {
+                      const statusClass =
+                        item.status === "bound"
+                          ? "seal-badge-ok"
+                          : item.status === "excluded"
+                            ? "seal-badge"
+                            : "seal-badge-warn";
+                      const statusLabel =
+                        item.status === "bound"
+                          ? t("mandatoryKbBound")
+                          : item.status === "excluded"
+                            ? t("mandatoryKbExcluded")
+                            : item.status === "ineligible"
+                              ? t("mandatoryKbIneligible")
+                              : t("mandatoryKbMissing");
+                      const isExcludingThis = excludingKbId === item.id;
+                      return h(
+                        "div",
+                        {
+                          key: item.id,
+                          className: "seal-card-compact seal-stack-sm",
+                        },
+                        h(
+                          "div",
+                          { className: "seal-row seal-between" },
+                          h(
+                            "div",
+                            { className: "seal-row" },
+                            h("strong", { className: "seal-small" }, item.title),
+                            h(
+                              "span",
+                              { className: "seal-badge seal-badge-warn" },
+                              t("badgeAlways"),
+                            ),
+                            item.kind === "material" &&
+                              item.policy.reuseMode === "verbatim" &&
+                              h(
+                                "span",
+                                { className: "seal-badge seal-badge-info" },
+                                t("badgeVerbatim"),
+                              ),
+                            h(
+                              "span",
+                              { className: `seal-badge ${statusClass}` },
+                              statusLabel,
+                            ),
+                          ),
+                          h(
+                            "div",
+                            { className: "seal-row" },
+                            item.status === "excluded"
+                              ? h(
+                                  "button",
+                                  {
+                                    type: "button",
+                                    className: "seal-btn-sm",
+                                    disabled: action.busy,
+                                    onClick: () =>
+                                      void runMandatoryKbAction(
+                                        "outline_restore_kb",
+                                        item.id,
+                                      ),
+                                  },
+                                  t("mandatoryKbRestore"),
+                                )
+                              : item.status === "missing" ||
+                                  item.status === "ineligible"
+                                ? h(
+                                    "button",
+                                    {
+                                      type: "button",
+                                      className: "seal-btn-sm",
+                                      disabled: action.busy,
+                                      onClick: () => {
+                                        setExcludingKbId(
+                                          isExcludingThis ? null : item.id,
+                                        );
+                                        setExcludeReason("");
+                                      },
+                                    },
+                                    t("mandatoryKbExclude"),
+                                  )
+                                : null,
+                          ),
+                        ),
+                        (item.policy.applyWhen ||
+                          item.exclusionReason ||
+                          item.ineligibleReason) &&
+                          h(
+                            "span",
+                            { className: "seal-small" },
+                            item.status === "excluded" && item.exclusionReason
+                              ? item.exclusionReason
+                              : item.status === "ineligible" &&
+                                  item.ineligibleReason
+                                ? item.ineligibleReason
+                                : item.policy.applyWhen,
+                          ),
+                        isExcludingThis &&
+                          item.status !== "bound" &&
+                          h(
+                            "div",
+                            { className: "seal-row" },
+                            h("input", {
+                              value: excludeReason,
+                              maxLength: 300,
+                              style: { flex: "1 1 200px", minWidth: 0 },
+                              placeholder: t(
+                                "mandatoryKbExcludeReasonPlaceholder",
+                              ),
+                              onChange: (event: any) =>
+                                setExcludeReason(String(event.target.value)),
+                            }),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "seal-btn-primary seal-btn-sm",
+                                disabled: action.busy || !excludeReason.trim(),
+                                onClick: () =>
+                                  void runMandatoryKbAction(
+                                    "outline_exclude_kb",
+                                    item.id,
+                                    excludeReason.trim(),
+                                  ),
+                              },
+                              t("mandatoryKbExcludeConfirm"),
+                            ),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "seal-btn-ghost seal-btn-sm",
+                                disabled: action.busy,
+                                onClick: () => {
+                                  setExcludingKbId(null);
+                                  setExcludeReason("");
+                                },
+                              },
+                              t("cancelDelete"),
+                            ),
+                          ),
+                      );
+                    }),
+                  ),
+                );
+              })(),
             h(
               "div",
               { className: "seal-outline-grid" },
@@ -7258,15 +7764,29 @@ currentWindow.__ModuleLoader__.load({
                                   setSelectedKbId(e.target.value),
                               },
                               h("option", { value: "" }, t("outlineSelectKbOption")),
-                              ...activeKbRecords.map((rec) =>
-                                h(
+                              ...activeKbRecords.map((rec) => {
+                                const policyTags = [
+                                  rec.policy?.inclusion === "always"
+                                    ? t("badgeAlways")
+                                    : "",
+                                  rec.kbKind === "material" &&
+                                  rec.policy?.reuseMode === "verbatim"
+                                    ? t("badgeVerbatim")
+                                    : "",
+                                ]
+                                  .filter(Boolean)
+                                  .join("·");
+                                const policySuffix = policyTags
+                                  ? ` [${policyTags}]`
+                                  : "";
+                                return h(
                                   "option",
                                   { key: rec.id, value: rec.id },
                                   rec.kbKind === "material"
-                                    ? `[${t("outlineKbMaterialTag")}] ${rec.title ?? rec.id}${rec.type ? ` (${rec.type})` : ""}`
-                                    : `${rec.title ?? rec.id}${rec.type ? ` (${rec.type})` : ""} · ${t(rec.verified ? "verified" : "unverified")}`,
-                                ),
-                              ),
+                                    ? `[${t("outlineKbMaterialTag")}] ${rec.title ?? rec.id}${rec.type ? ` (${rec.type})` : ""}${policySuffix}`
+                                    : `${rec.title ?? rec.id}${rec.type ? ` (${rec.type})` : ""} · ${t(rec.verified ? "verified" : "unverified")}${policySuffix}`,
+                                );
+                              }),
                             ),
                             h(
                               "button",
