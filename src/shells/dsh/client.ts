@@ -31,6 +31,11 @@ import {
   unverifiedBadgeTone,
 } from "../../workbench/knowledge.js";
 import {
+  parseMarkdownBlocks,
+  type MarkdownBlock,
+  type MarkdownInline,
+} from "../../workbench/markdown-view.js";
+import {
   addOutlineNode,
   canonicalOutlineDigest,
   deleteOutlineNode,
@@ -3049,6 +3054,193 @@ currentWindow.__ModuleLoader__.load({
           );
         }
 
+        function renderMarkdownInlines(
+          inlines: readonly MarkdownInline[],
+          keyPrefix: string,
+        ): any[] {
+          return inlines.map((node, index) => {
+            const key = `${keyPrefix}-${index}`;
+            switch (node.kind) {
+              case "text":
+                return node.text;
+              case "strong":
+                return h(
+                  "strong",
+                  { key },
+                  ...renderMarkdownInlines(node.children, key),
+                );
+              case "em":
+                return h(
+                  "em",
+                  { key },
+                  ...renderMarkdownInlines(node.children, key),
+                );
+              case "del":
+                return h(
+                  "del",
+                  { key },
+                  ...renderMarkdownInlines(node.children, key),
+                );
+              case "codespan":
+                return h("code", { key }, node.text);
+              case "br":
+                return h("br", { key });
+              case "link":
+                return h(
+                  "a",
+                  {
+                    key,
+                    href: node.href,
+                    target: "_blank",
+                    rel: "noopener noreferrer",
+                  },
+                  ...renderMarkdownInlines(node.children, key),
+                );
+            }
+          });
+        }
+
+        function renderMarkdownBlocks(
+          blocks: readonly MarkdownBlock[],
+          keyPrefix: string,
+        ): any[] {
+          return blocks.map((block, index) => {
+            const key = `${keyPrefix}-${index}`;
+            switch (block.kind) {
+              case "heading": {
+                const tag = `h${block.depth}` as
+                  | "h1"
+                  | "h2"
+                  | "h3"
+                  | "h4"
+                  | "h5"
+                  | "h6";
+                return h(
+                  tag,
+                  { key },
+                  ...renderMarkdownInlines(block.children, key),
+                );
+              }
+              case "paragraph":
+                return h(
+                  "p",
+                  { key },
+                  ...renderMarkdownInlines(block.children, key),
+                );
+              case "list": {
+                const listProps: Record<string, unknown> = { key };
+                if (
+                  block.ordered &&
+                  block.start !== undefined &&
+                  block.start !== 1
+                ) {
+                  listProps.start = block.start;
+                }
+                return h(
+                  block.ordered ? "ol" : "ul",
+                  listProps,
+                  ...block.items.map((item, itemIdx) =>
+                    h(
+                      "li",
+                      { key: `${key}-i-${itemIdx}` },
+                      ...renderMarkdownBlocks(
+                        item.children,
+                        `${key}-i-${itemIdx}`,
+                      ),
+                    ),
+                  ),
+                );
+              }
+              case "table":
+                return h(
+                  "div",
+                  { key, className: "seal-md-table-wrap" },
+                  h(
+                    "table",
+                    { className: "seal-md-table" },
+                    block.headers.length > 0 &&
+                      h(
+                        "thead",
+                        null,
+                        h(
+                          "tr",
+                          null,
+                          ...block.headers.map((cell, cellIdx) =>
+                            h(
+                              "th",
+                              {
+                                key: `${key}-h-${cellIdx}`,
+                                style: block.align[cellIdx]
+                                  ? { textAlign: block.align[cellIdx] }
+                                  : undefined,
+                              },
+                              ...renderMarkdownInlines(
+                                cell,
+                                `${key}-h-${cellIdx}`,
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                    block.rows.length > 0 &&
+                      h(
+                        "tbody",
+                        null,
+                        ...block.rows.map((row, rowIdx) =>
+                          h(
+                            "tr",
+                            { key: `${key}-r-${rowIdx}` },
+                            ...row.map((cell, cellIdx) =>
+                              h(
+                                "td",
+                                {
+                                  key: `${key}-r-${rowIdx}-c-${cellIdx}`,
+                                  style: block.align[cellIdx]
+                                    ? { textAlign: block.align[cellIdx] }
+                                    : undefined,
+                                },
+                                ...renderMarkdownInlines(
+                                  cell,
+                                  `${key}-r-${rowIdx}-c-${cellIdx}`,
+                                ),
+                              ),
+                            ),
+                          ),
+                        ),
+                      ),
+                  ),
+                );
+              case "blockquote":
+                return h(
+                  "blockquote",
+                  { key },
+                  ...renderMarkdownBlocks(block.children, key),
+                );
+              case "code":
+                return h(
+                  "pre",
+                  { key },
+                  h(
+                    "code",
+                    block.lang ? { "data-lang": block.lang } : undefined,
+                    block.text,
+                  ),
+                );
+              case "hr":
+                return h("hr", { key });
+            }
+          });
+        }
+
+        function MarkdownReadableView(props: { text: string }) {
+          const blocks = parseMarkdownBlocks(props.text);
+          return h(
+            "div",
+            { className: "seal-markdown-view" },
+            ...renderMarkdownBlocks(blocks, "md"),
+          );
+        }
+
         function KnowledgeDetail(props: {
           vaultId: string;
           kind: string;
@@ -3056,9 +3248,11 @@ currentWindow.__ModuleLoader__.load({
           refreshTick: number;
           issues?: Array<{ code: string; kind?: string }>;
           overviewSubjectVerified?: boolean;
+          inDrawer?: boolean;
           reload(): void;
           onClose?: () => void;
           onLoaded?: (id: string) => void;
+          onDirtyChange?: (dirty: boolean) => void;
         }) {
           const uiLocale = t("localeCode") === "en" ? "en" : "zh";
           const detailKey = `${props.vaultId}:${props.kind}:${props.id}`;
@@ -3146,6 +3340,12 @@ currentWindow.__ModuleLoader__.load({
           React.useEffect(() => {
             entryDelete.reset();
           }, [detailKey]);
+          const [bodyView, setBodyView] = React.useState<"readable" | "source">(
+            "readable",
+          );
+          React.useEffect(() => {
+            setBodyView("readable");
+          }, [detailKey]);
           const [editing, setEditing] = React.useState(() =>
             hasStoredEdits(
               `seal:buffers:kb:${props.vaultId}:${props.kind}:${props.id}`,
@@ -3165,6 +3365,22 @@ currentWindow.__ModuleLoader__.load({
             currentState.status === "value"
               ? String(currentState.value?.revision ?? "")
               : "";
+          const currentSyncKey =
+            loadedEntry && loadedRevision ? `${detailKey}:${loadedRevision}` : "";
+          const isPolicySynced =
+            currentSyncKey !== "" && policySyncRef.current === currentSyncKey;
+          const loadedPolicy = loadedEntry
+            ? entryPolicy(loadedEntry.fields ?? {})
+            : null;
+          const policyDirty = Boolean(
+            isPolicySynced &&
+              loadedPolicy &&
+              (props.kind === "record" || props.kind === "material") &&
+              (policyInclusion !== loadedPolicy.inclusion ||
+                (props.kind === "material" &&
+                  policyReuseMode !== loadedPolicy.reuseMode) ||
+                policyApplyWhen.trim() !== (loadedPolicy.applyWhen ?? "")),
+          );
           React.useEffect(() => {
             if (!loadedEntry || !loadedRevision) return;
             const syncKey = `${detailKey}:${loadedRevision}`;
@@ -3177,6 +3393,12 @@ currentWindow.__ModuleLoader__.load({
             );
             setPolicyApplyWhen(syncedPolicy.applyWhen ?? "");
           }, [detailKey, loadedEntry, loadedRevision, props.kind]);
+          React.useEffect(() => {
+            props.onDirtyChange?.(dirty || policyDirty);
+            return () => {
+              props.onDirtyChange?.(false);
+            };
+          }, [dirty, policyDirty]);
           if (currentState.status === "loading")
             return h(
               "p",
@@ -3202,11 +3424,6 @@ currentWindow.__ModuleLoader__.load({
           }
           const { entry, revision } = currentState.value;
           const currentPolicy = entryPolicy(entry.fields ?? {});
-          const policyDirty =
-            policyInclusion !== currentPolicy.inclusion ||
-            (props.kind === "material" &&
-              policyReuseMode !== currentPolicy.reuseMode) ||
-            policyApplyWhen.trim() !== (currentPolicy.applyWhen ?? "");
           const savePolicy = () =>
             action.run(async () => {
               await api("kb", {
@@ -3473,6 +3690,7 @@ currentWindow.__ModuleLoader__.load({
                   t("refresh"),
                 ),
                 props.onClose &&
+                  !props.inDrawer &&
                   h(
                     "button",
                     {
@@ -3510,7 +3728,8 @@ currentWindow.__ModuleLoader__.load({
             ...entry.issues.map((issue: string, index: number) =>
               h("p", { key: index, className: "seal-error" }, issue),
             ),
-            dirty && h("p", { className: "seal-notice" }, t("dirty")),
+            (dirty || policyDirty) &&
+              h("p", { className: "seal-notice" }, t("dirty")),
             (props.kind === "record" || props.kind === "material") &&
               !editing &&
               h(
@@ -3700,27 +3919,53 @@ currentWindow.__ModuleLoader__.load({
                 ),
             (editing || entry.body.trim().length > 0) &&
               h(
-                "label",
-                null,
-                t("body"),
+                "div",
+                { className: "seal-stack-sm" },
+                h(
+                  "div",
+                  { className: "seal-row seal-between" },
+                  h("span", { className: "seal-small" }, t("body")),
+                  !editing &&
+                    h(
+                      "div",
+                      { className: "seal-segmented", role: "tablist" },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          role: "tab",
+                          "aria-selected": bodyView === "readable",
+                          onClick: () => setBodyView("readable"),
+                        },
+                        t("bodyViewReadable"),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          role: "tab",
+                          "aria-selected": bodyView === "source",
+                          onClick: () => setBodyView("source"),
+                        },
+                        t("bodyViewSource"),
+                      ),
+                    ),
+                ),
                 editing
                   ? h("textarea", {
+                      rows: 12,
+                      "aria-label": t("body"),
                       value: buffers[keyFor("body")]?.value ?? entry.body,
                       onChange: (event: any) =>
                         setField("body", event.target.value, entry.body),
                     })
-                  : h(
-                      "pre",
-                      {
-                        style: {
-                          whiteSpace: "pre-wrap",
-                          overflowWrap: "anywhere",
-                          font: "inherit",
-                          margin: 0,
-                        },
-                      },
-                      entry.body,
-                    ),
+                  : bodyView === "readable"
+                    ? h(MarkdownReadableView, { text: entry.body })
+                    : h(
+                        "pre",
+                        { className: "seal-markdown-source" },
+                        entry.body,
+                      ),
               ),
             editing &&
               h(
@@ -3856,8 +4101,7 @@ currentWindow.__ModuleLoader__.load({
             kind: string;
             id: string;
           } | null>(null);
-          const detailPanelRef = React.useRef<HTMLDivElement | null>(null);
-          const lastScrolledDetailRef = React.useRef<string | null>(null);
+          const detailDirtyRef = React.useRef(false);
           const [files, setFiles] = React.useState<
             Array<{ path: string; name: string }>
           >([]);
@@ -3932,23 +4176,25 @@ currentWindow.__ModuleLoader__.load({
             candidateReqRef.current += 1;
           };
 
-          const scrollDetailIntoView = () => {
-            detailPanelRef.current?.scrollIntoView?.({
-              behavior: "smooth",
-              block: "nearest",
-            });
+          const guardDetailLeave = (operation: () => void) => {
+            if (detailDirtyRef.current && !window.confirm(t("leave"))) return;
+            detailDirtyRef.current = false;
+            operation();
+          };
+          const openDetail = (kind: string, id: string) => {
+            if (detail?.kind === kind && detail?.id === id) return;
+            guardDetailLeave(() => setDetail({ kind, id }));
           };
           React.useEffect(() => {
-            if (!detail) {
-              lastScrolledDetailRef.current = null;
-              return;
-            }
-            const key = `${vaultId}:${detail.kind}:${detail.id}`;
-            if (lastScrolledDetailRef.current !== key) {
-              lastScrolledDetailRef.current = key;
-              scrollDetailIntoView();
-            }
-          }, [vaultId, detail?.kind, detail?.id]);
+            if (!detail) return;
+            const onKeyDown = (event: KeyboardEvent) => {
+              if (event.key !== "Escape" || event.defaultPrevented) return;
+              event.preventDefault();
+              guardDetailLeave(() => setDetail(null));
+            };
+            window.addEventListener("keydown", onKeyDown);
+            return () => window.removeEventListener("keydown", onKeyDown);
+          }, [Boolean(detail)]);
 
           const healthyVaults = props.overview.vaults.filter(
             (item) => !item.error,
@@ -4037,8 +4283,19 @@ currentWindow.__ModuleLoader__.load({
             }
           }, [catalog, openBatchId]);
 
+          const confirmNavigateFromDetail = (operation: () => void) => {
+            if (
+              (detailDirtyRef.current || hasStoredEdits()) &&
+              !window.confirm(t("leave"))
+            ) {
+              return;
+            }
+            detailDirtyRef.current = false;
+            operation();
+          };
+
           const switchVault = (nextVaultId: string) =>
-            navigate(() => {
+            confirmNavigateFromDetail(() => {
               setVaultId(nextVaultId);
               setSubTab("subject");
               setQuery("");
@@ -4061,7 +4318,7 @@ currentWindow.__ModuleLoader__.load({
           const switchSubTab = (
             nextTab: "subject" | "evidence" | "materials",
           ) =>
-            navigate(() => {
+            confirmNavigateFromDetail(() => {
               setSubTab(nextTab);
               setInclusion("");
               setReuseMode("");
@@ -5206,11 +5463,13 @@ currentWindow.__ModuleLoader__.load({
                                   {
                                     key: item.id,
                                     className: isSelected
-                                      ? "seal-evidence-card seal-row-selected"
-                                      : "seal-evidence-card",
+                                      ? "seal-evidence-card seal-clickable-card seal-row-selected"
+                                      : "seal-evidence-card seal-clickable-card",
                                     "aria-current": isSelected
                                       ? "true"
                                       : undefined,
+                                    onClick: () =>
+                                      openDetail(item.kind, item.id),
                                   },
                                   hasThumb
                                     ? h("img", {
@@ -5237,17 +5496,10 @@ currentWindow.__ModuleLoader__.load({
                                           type: "button",
                                           className: "seal-btn-sm",
                                           "aria-pressed": isSelected,
-                                          onClick: () =>
-                                            navigate(() => {
-                                              if (isSelected) {
-                                                scrollDetailIntoView();
-                                              } else {
-                                                setDetail({
-                                                  kind: item.kind,
-                                                  id: item.id,
-                                                });
-                                              }
-                                            }),
+                                          onClick: (event: any) => {
+                                            event.stopPropagation();
+                                            openDetail(item.kind, item.id);
+                                          },
                                         },
                                         t("details"),
                                       ),
@@ -5337,27 +5589,6 @@ currentWindow.__ModuleLoader__.load({
                               },
                               t("next"),
                             ),
-                          ),
-                        detail &&
-                          detail.kind === "record" &&
-                          h(
-                            "div",
-                            {
-                              ref: detailPanelRef,
-                              className: "seal-detail-panel",
-                            },
-                            h(KnowledgeDetail, {
-                              key: `${vaultId}:${detail.kind}:${detail.id}`,
-                              vaultId,
-                              ...detail,
-                              refreshTick: props.refreshTick,
-                              onClose: () => setDetail(null),
-                              onLoaded: () => scrollDetailIntoView(),
-                              reload: () => {
-                                resource.reload();
-                                props.reload();
-                              },
-                            }),
                           ),
                       )),
                 subTab === "materials" &&
@@ -5451,11 +5682,13 @@ currentWindow.__ModuleLoader__.load({
                                     {
                                       key: item.id,
                                       className: isSelected
-                                        ? "seal-card-compact seal-row-selected"
-                                        : "seal-card-compact",
+                                        ? "seal-card-compact seal-clickable-card seal-row-selected"
+                                        : "seal-card-compact seal-clickable-card",
                                       "aria-current": isSelected
                                         ? "true"
                                         : undefined,
+                                      onClick: () =>
+                                        openDetail(item.kind, item.id),
                                     },
                                     h(
                                       "div",
@@ -5512,17 +5745,10 @@ currentWindow.__ModuleLoader__.load({
                                           type: "button",
                                           className: "seal-btn-sm",
                                           "aria-pressed": isSelected,
-                                          onClick: () =>
-                                            navigate(() => {
-                                              if (isSelected) {
-                                                scrollDetailIntoView();
-                                              } else {
-                                                setDetail({
-                                                  kind: item.kind,
-                                                  id: item.id,
-                                                });
-                                              }
-                                            }),
+                                          onClick: (event: any) => {
+                                            event.stopPropagation();
+                                            openDetail(item.kind, item.id);
+                                          },
                                         },
                                         t("details"),
                                       ),
@@ -5556,27 +5782,6 @@ currentWindow.__ModuleLoader__.load({
                                 t("next"),
                               ),
                             ),
-                          detail &&
-                            detail.kind === "material" &&
-                            h(
-                              "div",
-                              {
-                                ref: detailPanelRef,
-                                className: "seal-detail-panel",
-                              },
-                              h(KnowledgeDetail, {
-                                key: `${vaultId}:${detail.kind}:${detail.id}`,
-                                vaultId,
-                                ...detail,
-                                refreshTick: props.refreshTick,
-                                onClose: () => setDetail(null),
-                                onLoaded: () => scrollDetailIntoView(),
-                                reload: () => {
-                                  resource.reload();
-                                  props.reload();
-                                },
-                              }),
-                            ),
                         ),
                   ),
                 catalog &&
@@ -5605,7 +5810,7 @@ currentWindow.__ModuleLoader__.load({
                                 if (issue.kind === "subject") {
                                   switchSubTab("subject");
                                 } else if (issue.kind === "record") {
-                                  navigate(() => {
+                                  confirmNavigateFromDetail(() => {
                                     setSubTab("evidence");
                                     setOffset(0);
                                     setDetail({
@@ -5614,7 +5819,7 @@ currentWindow.__ModuleLoader__.load({
                                     });
                                   });
                                 } else if (issue.kind === "material") {
-                                  navigate(() => {
+                                  confirmNavigateFromDetail(() => {
                                     setSubTab("materials");
                                     setOffset(0);
                                     setDetail({
@@ -5669,6 +5874,120 @@ currentWindow.__ModuleLoader__.load({
                   ),
               ),
             actionStatus(action),
+            detail &&
+              (detail.kind === "record" || detail.kind === "material") &&
+              (() => {
+                const drawerItems =
+                  catalog &&
+                  ((subTab === "evidence" && detail.kind === "record") ||
+                    (subTab === "materials" && detail.kind === "material"))
+                    ? ((catalog.items ?? []) as Array<{
+                        kind: string;
+                        id: string;
+                      }>)
+                    : [];
+                const activeIndex = drawerItems.findIndex(
+                  (item) =>
+                    item.kind === detail.kind && item.id === detail.id,
+                );
+                const prevItem =
+                  activeIndex > 0 ? drawerItems[activeIndex - 1] : null;
+                const nextItem =
+                  activeIndex >= 0 && activeIndex < drawerItems.length - 1
+                    ? drawerItems[activeIndex + 1]
+                    : null;
+                return h(
+                  "div",
+                  {
+                    className: "seal-drawer-backdrop",
+                    onClick: () => guardDetailLeave(() => setDetail(null)),
+                  },
+                  h(
+                    "div",
+                    {
+                      className: "seal-drawer-panel",
+                      role: "dialog",
+                      "aria-modal": "true",
+                      "aria-label": t("details"),
+                      onClick: (event: any) => event.stopPropagation(),
+                    },
+                    h(
+                      "div",
+                      { className: "seal-drawer-topbar" },
+                      h(
+                        "div",
+                        { className: "seal-row" },
+                        activeIndex >= 0 &&
+                          h(
+                            React.Fragment,
+                            null,
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "seal-btn-sm",
+                                disabled: !prevItem,
+                                onClick: () =>
+                                  prevItem &&
+                                  openDetail(prevItem.kind, prevItem.id),
+                              },
+                              t("drawerPrevItem"),
+                            ),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "seal-btn-sm",
+                                disabled: !nextItem,
+                                onClick: () =>
+                                  nextItem &&
+                                  openDetail(nextItem.kind, nextItem.id),
+                              },
+                              t("drawerNextItem"),
+                            ),
+                            h(
+                              "span",
+                              { className: "seal-small" },
+                              `${activeIndex + 1} / ${drawerItems.length}`,
+                            ),
+                          ),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "seal-btn-sm",
+                          onClick: () =>
+                            guardDetailLeave(() => setDetail(null)),
+                        },
+                        t("closeDetail"),
+                      ),
+                    ),
+                    h(
+                      "div",
+                      { className: "seal-drawer-body" },
+                      h(KnowledgeDetail, {
+                        key: `${vaultId}:${detail.kind}:${detail.id}`,
+                        vaultId,
+                        ...detail,
+                        inDrawer: true,
+                        refreshTick: props.refreshTick,
+                        onDirtyChange: (nextDirty: boolean) => {
+                          detailDirtyRef.current = nextDirty;
+                        },
+                        onClose: () => {
+                          detailDirtyRef.current = false;
+                          setDetail(null);
+                        },
+                        reload: () => {
+                          resource.reload();
+                          props.reload();
+                        },
+                      }),
+                    ),
+                  ),
+                );
+              })(),
           );
         }
 
