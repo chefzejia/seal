@@ -243,6 +243,131 @@ function bracketText(before: string, after: string): boolean {
   return false;
 }
 
+type VerbatimSlot =
+  | { type: 'free' }
+  | { type: 'checkbox' }
+  | { type: 'date'; year: string; month: string; day: string };
+
+/** Deterministically check whether `actual` only filled blanks or bracketed placeholders in `expected`. */
+export function matchesVerbatimTemplateUnit(expected: string, actual: string): boolean {
+  const normExpected = expected.replace(/\r\n/g, '\n');
+  const normActual = actual.replace(/\r\n/g, '\n');
+  if (!normExpected.trim()) return !normActual.trim();
+  if (normExpected === normActual) return true;
+
+  const slotPattern =
+    /([ \t\u00a0\u3000]*\d{0,4}[ \t\u00a0\u3000]*年[ \t\u00a0\u3000]*\d{0,2}[ \t\u00a0\u3000]*月[ \t\u00a0\u3000]*\d{0,2}[ \t\u00a0\u3000]*日)|([_＿]{2,})|([ \u00a0\u3000]{2,}|\t+)|([□☐☑■√])|(（[ \t\u00a0\u3000]*）|\([ \t\u00a0\u3000]*\)|\[[ \t\u00a0\u3000]*\]|【[ \t\u00a0\u3000]*】)|(【[^【】\n]{1,80}】|\[[^\[\]\n]{1,80}\])/gu;
+
+  const literals: string[] = [];
+  const slots: VerbatimSlot[] = [];
+  let cursor = 0;
+  let literalStart = 0;
+
+  for (const match of normExpected.matchAll(slotPattern)) {
+    const token = match[0];
+    if (match[1] !== undefined) {
+      const dm =
+        /^([ \t\u00a0\u3000]*)(\d{0,4})[ \t\u00a0\u3000]*年[ \t\u00a0\u3000]*(\d{0,2})[ \t\u00a0\u3000]*月[ \t\u00a0\u3000]*(\d{0,2})[ \t\u00a0\u3000]*日$/u.exec(
+          token,
+        );
+      if (dm) {
+        const [, lead, year, month, day] = dm;
+        if (year && month && day) {
+          // Complete historical date: keep digits literal, only allow 2+ leading spaces/tabs as a free slot.
+          if (lead.length >= 2 || lead.includes('\t')) {
+            literals.push(normExpected.slice(literalStart, match.index));
+            slots.push({ type: 'free' });
+            literalStart = match.index + lead.length;
+          }
+          cursor = match.index + token.length;
+          continue;
+        }
+        literals.push(normExpected.slice(literalStart, match.index));
+        slots.push({ type: 'date', year, month, day });
+        literalStart = match.index + token.length;
+        cursor = literalStart;
+        continue;
+      }
+    }
+    literals.push(normExpected.slice(literalStart, match.index));
+    slots.push(match[4] !== undefined ? { type: 'checkbox' } : { type: 'free' });
+    literalStart = match.index + token.length;
+    cursor = literalStart;
+  }
+  if (cursor <= normExpected.length) {
+    literals.push(normExpected.slice(literalStart));
+  }
+
+  if (slots.length === 0) return bracketText(normExpected, normActual);
+
+  const firstLit = literals[0];
+  const lastLit = literals[slots.length];
+  if (!normActual.startsWith(firstLit) || !normActual.endsWith(lastLit)) {
+    return bracketText(normExpected, normActual);
+  }
+  const startPos = firstLit.length;
+  const limit = normActual.length - lastLit.length;
+  if (limit < startPos) return bracketText(normExpected, normActual);
+
+  const failed = new Set<string>();
+  const canMatch = (slotIdx: number, pos: number): boolean => {
+    if (slotIdx === slots.length) return pos === limit;
+    const key = `${slotIdx}:${pos}`;
+    if (failed.has(key)) return false;
+
+    const slot = slots[slotIdx];
+    const hasNextLit = slotIdx + 1 < slots.length;
+    const nextLit = hasNextLit ? literals[slotIdx + 1] : '';
+
+    if (slot.type === 'checkbox') {
+      if (pos < limit && '□☐☑■√'.includes(normActual[pos])) {
+        const nextPos = pos + 1;
+        if (!hasNextLit) {
+          if (canMatch(slotIdx + 1, nextPos)) return true;
+        } else if (normActual.startsWith(nextLit, nextPos) && nextPos + nextLit.length <= limit) {
+          if (canMatch(slotIdx + 1, nextPos + nextLit.length)) return true;
+        }
+      }
+    } else if (slot.type === 'date') {
+      const dateRe = new RegExp(
+        `^[ \\t\\u00a0\\u3000]*${slot.year || '\\d*'}[ \\t\\u00a0\\u3000]*年[ \\t\\u00a0\\u3000]*${slot.month || '\\d*'}[ \\t\\u00a0\\u3000]*月[ \\t\\u00a0\\u3000]*${slot.day || '\\d*'}[ \\t\\u00a0\\u3000]*日`,
+        'u',
+      );
+      const dm = dateRe.exec(normActual.slice(pos, limit));
+      if (dm) {
+        const nextPos = pos + dm[0].length;
+        if (!hasNextLit) {
+          if (canMatch(slotIdx + 1, nextPos)) return true;
+        } else if (normActual.startsWith(nextLit, nextPos) && nextPos + nextLit.length <= limit) {
+          if (canMatch(slotIdx + 1, nextPos + nextLit.length)) return true;
+        }
+      }
+    } else {
+      if (!hasNextLit) {
+        if (canMatch(slotIdx + 1, limit)) return true;
+      } else if (nextLit === '') {
+        for (let nextPos = pos; nextPos <= limit; nextPos++) {
+          if (canMatch(slotIdx + 1, nextPos)) return true;
+        }
+      } else {
+        let searchFrom = pos;
+        while (searchFrom + nextLit.length <= limit) {
+          const found = normActual.indexOf(nextLit, searchFrom);
+          if (found < 0 || found + nextLit.length > limit) break;
+          if (canMatch(slotIdx + 1, found + nextLit.length)) return true;
+          searchFrom = found + 1;
+        }
+      }
+    }
+
+    failed.add(key);
+    return false;
+  };
+
+  if (slots.length <= 64 && canMatch(0, startPos)) return true;
+  return bracketText(normExpected, normActual);
+}
+
 function difference(kind: DifferenceKind, address: string, before: string, after: string, details?: unknown, reportAddress = address): Difference {
   return { id: sha256Hex(JSON.stringify([kind, address, before, after, ...(details === undefined ? [] : [details])])), kind, address: reportAddress, before, after, ...(kind === 'modified' && bracketText(before, after) ? { subtype: 'bracketText' as const } : {}) };
 }

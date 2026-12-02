@@ -197,7 +197,7 @@ export async function checkDraft(
     };
     identityError?: string;
     requirements?: { C12: unknown[]; C14: unknown[] };
-    outline?: { C17: unknown[]; invalidAuthorization?: { item: string; reason: string } };
+    outline?: { C17: unknown[]; invalidAuthorization?: { item: string; reason: string }; invalidAuthorizations?: Array<{ item: string; reason: string }> };
     requirementsState?: RequirementsState;
     knownDrafts?: readonly string[];
     includeOrphanCoverage?: boolean;
@@ -480,6 +480,9 @@ export async function checkDraft(
   invalidAuthorizations.push(...coverageEvaluation.invalidAuthorizations);
   if (input.outline?.invalidAuthorization) {
     invalidAuthorizations.push(input.outline.invalidAuthorization);
+  }
+  if (input.outline?.invalidAuthorizations?.length) {
+    invalidAuthorizations.push(...input.outline.invalidAuthorizations);
   }
   const readonlyHints = readOnlyHints(parts);
   const identityIssues: Array<{

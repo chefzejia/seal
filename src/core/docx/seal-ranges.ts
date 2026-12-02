@@ -18,8 +18,11 @@ export function rangeRelation(range: Pick<SealRange, 'start' | 'end'>, start: nu
   return 'partial';
 }
 
-/** Parse Word bookmark pairs directly; offsets are transient to this document version. */
-export function sealRanges(xml: string): SealRange[] {
+function parsePrefixedSealRanges(
+  xml: string,
+  matchesPrefix: (name: string) => boolean,
+  pattern: RegExp,
+): SealRange[] {
   const elements = xmlElements(xml), tokens = visibleTextPositions(xml);
   const documentText = tokens.map(token => token.text).join('');
   const starts = new Map<string, { name: string; startXml: number; position: number }>();
@@ -44,8 +47,8 @@ export function sealRanges(xml: string): SealRange[] {
     if (element.name === 'w:bookmarkStart') {
       const raw = /\bw:name\s*=\s*(["'])(.*?)\1/.exec(open)?.[2];
       const name = raw && unescapeXml(raw);
-      if (!name?.startsWith('_Seal_')) continue;
-      if (!/^_Seal_[PF]_[A-Za-z0-9]+$/.test(name) || starts.has(id) || seenNames.has(name)) throw new Error('Seal 书签名称或编号无效、重复');
+      if (!name || !matchesPrefix(name)) continue;
+      if (!pattern.test(name) || starts.has(id) || seenNames.has(name)) throw new Error('Seal 书签名称或编号无效、重复');
       const count = counts.get(id)!;
       if (count.starts !== 1 || count.ends !== 1) throw new Error('Seal 书签编号重复或缺少结束标记');
       seenNames.add(name);
@@ -64,4 +67,22 @@ export function sealRanges(xml: string): SealRange[] {
     if (result[index].start > result[index].end || index && result[index].startXml < result[index - 1].endXml) throw new Error('Seal 书签范围交叉或嵌套');
   }
   return result;
+}
+
+/** Parse pending/fact Word bookmark pairs directly; offsets are transient to this document version. */
+export function sealRanges(xml: string): SealRange[] {
+  return parsePrefixedSealRanges(
+    xml,
+    name => name.startsWith('_Seal_') && !name.startsWith('_Seal_C_'),
+    /^_Seal_[PF]_[A-Za-z0-9]+$/,
+  );
+}
+
+/** Parse copy_from_kb range bookmarks; allows inner _Seal_P_/_Seal_F_ bookmarks inside copied blocks. */
+export function sealCopyRanges(xml: string): SealRange[] {
+  return parsePrefixedSealRanges(
+    xml,
+    name => name.startsWith('_Seal_C_'),
+    /^_Seal_C_[A-Za-z0-9]+$/,
+  );
 }

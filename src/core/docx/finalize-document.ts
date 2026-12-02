@@ -5,7 +5,7 @@ import { auditImageLayout } from './layout.js';
 import { validatePackageStructure } from './package-structure.js';
 import { elementChildren, unescapeXml, xmlElements, type XmlElement } from './xml.js';
 import { sha256Hex, writeZip } from './zip.js';
-import { sealRanges } from './seal-ranges.js';
+import { sealCopyRanges, sealRanges } from './seal-ranges.js';
 
 export interface FinalizeMark {
   id: string;
@@ -155,7 +155,7 @@ export async function finalizeDocument(draft: Uint8Array, base: Uint8Array, cont
   if (!Array.isArray(context.marks)) throw new Error('定稿上下文缺少台账标记');
   const parts = await validated(draft,host), decoder = new TextDecoder('utf-8',{fatal:true});
   await validated(base,host);
-  const current = scan(decoder.decode(parts.get('word/document.xml')!)), ranges = sealRanges(current.xml);
+  const current = scan(decoder.decode(parts.get('word/document.xml')!)), ranges = sealRanges(current.xml), copyRanges = sealCopyRanges(current.xml);
   const rangeByName = new Map(ranges.map(item => [item.name, item]));
   const currentMask = mask(current), changes = new Map<number,string | undefined>(), ids = new Set<string>();
   for (const mark of context.marks) {
@@ -196,7 +196,7 @@ export async function finalizeDocument(draft: Uint8Array, base: Uint8Array, cont
     xml = xml.slice(0,run.element.start)+replacement+xml.slice(run.element.end);
   }
   if (representation(scan(xml),new Map()) !== representation(current,changes)) throw new Error('定稿清理改变了目标高亮以外的文档内容');
-  const bookmarkIds = new Set(ranges.map(range => range.bookmarkId));
+  const bookmarkIds = new Set([...ranges.map(range => range.bookmarkId), ...copyRanges.map(range => range.bookmarkId)]);
   const markers = xmlElements(xml).filter(element => {
     if (element.name !== 'w:bookmarkStart' && element.name !== 'w:bookmarkEnd') return false;
     const open = xml.slice(element.start, element.openEnd), id = /\bw:id\s*=\s*["']([^"']+)["']/.exec(open)?.[1];

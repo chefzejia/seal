@@ -47,6 +47,9 @@
 | `files` | 原件与图片的相对路径列表 |
 | `source` | 出处（母本文件名与章节、扫描件文件名等） |
 | `tags` | 自由标签 |
+| `inclusion` | 引用策略：`always`（必须放入）或 `on_demand`（按需选用，缺省） |
+| `reuseMode` | 复用方式：`verbatim`（原文照搬，仅填空/标黄）或 `adapt`（可按项目改写，缺省） |
+| `applyWhen` | 可选，人的适用条件备注（最多 200 字，提示 AI/人在何时必放或排除） |
 | `verified`、`verifiedAt` | 是否已由人核实及核实时间 |
 
 - `不适用` 只能来自资料原文的明确表述或人的设置，不得根据标题猜测。
@@ -54,8 +57,8 @@
 
 ## 五、写作素材（`materials/<id>.md`）
 
-- frontmatter 包括 `title`、`tags`、`source`；正文为 Markdown，可以引用 `files/` 中的图片。
-- 素材供 Agent 检索与改写。Seal 不核验其内容，只在投标时记录引用来源。
+- frontmatter 包括 `title`、`tags`、`source`、`files` 以及可选通用策略字段 `inclusion`、`reuseMode`、`applyWhen`；正文为 Markdown，可以引用 `files/` 中的图片。
+- 标记为 `adapt` 的素材供 Agent 检索与改写；标记为 `verbatim` 的素材须由 Agent 在编制草稿时经 `copy_from_kb` 原文复制并在 C17 中校验静态条款未被改写。Seal 不对素材本身做事实真实性核验，只在投标时记录复制回执与来源。
 
 ## 六、体检（按参考日期，通常为项目截标日）
 
@@ -81,12 +84,14 @@
 
 ## 八、检索（`searchKnowledge`）
 
-按关键词检索标题、正文、字段与标签（中文按单字或二元组匹配），可按类型、标签与有效期状态过滤。返回有上限的简要结果：`id`、类型、标题、关键字段、有效期状态与命中片段。
+按关键词检索标题、正文、字段与标签（中文按单字或二元组匹配），可按类型、标签、有效期状态以及 `inclusion`（`always | on_demand`）、`reuseMode`（`verbatim | adapt`）过滤。返回有上限的简要结果：`id`、类型、标题、关键字段、`policy`、有效期状态与命中片段。
 
 ## 九、写入权限
 
-- Agent 可以新建、修改、删除记录与素材，可以附加文件，但不能设置 `verified`、`verifiedAt`、`verifiedFields` 或内部 `__seal*` 字段；携带这些字段的**任何**写入动作（包括 `create`、`update`、`delete`、`attach_file`、`dismiss_candidate`）在执行前一律直接拒绝，不得改动文件或日志。
-- 核实只能由人在工作台完成。已核实的记录或字段发生实质内容变化后，核实状态自动清除；对记录执行未产生字段或正文变化的保存时，不得静默破坏已有的有效核实签名。
+- Agent 可以新建、修改、删除普通按需（`on_demand` + `adapt`）的记录与素材，可以附加文件，但：
+  - 不能设置 `verified`、`verifiedAt`、`verifiedFields`、内部 `__seal*` 字段，以及知识库策略字段 `inclusion`、`reuseMode`、`applyWhen`（策略字段只能由人在工作台通过 `KnowledgeBase.setPolicy` 设置）；携带这些字段的**任何**写入动作在执行前一律直接拒绝，不得改动文件或日志。
+  - Agent 不能删除已标记为 `inclusion: "always"` 或 `reuseMode: "verbatim"` 的条目，也不能修改 `reuseMode: "verbatim"` 条目的内容、字段或附件。
+- 核实与策略设置只能由人在工作台完成。已核实的记录或字段发生实质内容变化后，核实状态自动清除；对记录执行未产生字段或正文变化的保存时，不得静默破坏已有的有效核实签名；人通过 `setPolicy` 切换策略字段不破坏已有核实 HMAC 签名。
 - 核实标记带有用 `SEAL_HOME/keys/` 中的密钥对记录内容指纹计算的 HMAC；直接改写文件伪造或被外部篡改的核实标记签名无效，一律视为未核实，并在体检（`health()` 与单条读取）中明确报告。
 - 每次写入都追加变更日志。
 - **工作台人工删除与资产回收（仅 owner 界面开放）**：

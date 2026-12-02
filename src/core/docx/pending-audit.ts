@@ -1,5 +1,5 @@
 import { elementChildren, unescapeXml, xmlElements, type XmlElement } from './xml.js';
-import { sealRanges } from './seal-ranges.js';
+import { sealCopyRanges, sealRanges } from './seal-ranges.js';
 
 const TEXT_ELEMENT_NAMES = new Set(['w:t', 'w:tab', 'w:br', 'w:cr']);
 const EXCLUDED_ANCESTOR_NAMES = new Set(['w:txbxContent', 'w:del', 'w:moveFrom', 'w:drawing', 'w:pict', 'w:object']);
@@ -60,7 +60,10 @@ function currentVisibleRunProperties(xml: string): string[] {
 
 export function auditSealPending(documentXml: string, names: readonly string[]): Array<{ id: string; reason: string }> {
   let ranges: ReturnType<typeof sealRanges>;
-  try { ranges = sealRanges(documentXml); }
+  try {
+    ranges = sealRanges(documentXml);
+    sealCopyRanges(documentXml);
+  }
   catch { return names.map(id => ({ id, reason: 'Seal 书签无效、缺失或交叉' })); }
   if (names.length === 0) return [];
   const rangeByName = new Map(ranges.map(item => [item.name, item]));

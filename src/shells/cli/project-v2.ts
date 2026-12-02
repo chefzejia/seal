@@ -13,6 +13,7 @@ import {
   editBidDraft,
   persistEditedDraft,
   type AgentEdit,
+  type ResolvedKbCopy,
 } from "../../core/bid/edit.js";
 import {
   checkDraft,
@@ -46,7 +47,11 @@ import {
 import type { ExtractionRange } from "../../core/docx/range-extraction.js";
 import { markdownImageTokens } from "../../core/docx/markdown.js";
 import { sha256Hex } from "../../core/docx/zip.js";
-import { KnowledgeBase } from "../../core/kb/index.js";
+import {
+  entryPolicy,
+  kbEntryContentDigest,
+  KnowledgeBase,
+} from "../../core/kb/index.js";
 import {
   resolveFactReferences,
   recordFactSource,
@@ -57,7 +62,7 @@ import {
 } from "../../core/bid/facts.js";
 import { readableParagraphs } from "../../core/docx/read-document.js";
 import { validatePackageStructure } from "../../core/docx/package-structure.js";
-import type { KbEntry } from "../../core/kb/types.js";
+import type { KbEntry, KbPolicy } from "../../core/kb/types.js";
 import {
   assertKnowledgeBaseTree,
   knowledgeBasesRoot,
@@ -80,11 +85,14 @@ import {
   assertLockedTemplateTransitions,
   canonicalOutlineDigest,
   checkOutlineConsistency,
+  computeMandatoryKbDigest,
+  evaluateKbExclusions,
   evaluateOutlineConfirmation,
   isSafeMaterialPath,
   parseOutline,
   patchOutline,
   validateOutlineInput,
+  type MandatoryKbPolicyItem,
   type OutlineDocument,
   type OutlineKbMediaState,
   type OutlineMaterialState,
@@ -521,11 +529,16 @@ async function loadFactContext(
     thirdPartyCreditCodes: string[];
   };
   knowledgeError?: string;
+  kbPolicyErrors: Array<{ kbId?: string; reason: string }>;
   quoteErrors: Map<string, string>;
   kbMediaFileErrors: Map<string, string>;
   kbRecords: OutlineKbRecordSummary[];
   kbRecordHasFiles: Map<string, boolean>;
   kbMaterials: Map<string, KbEntry>;
+  kbPolicies: Map<string, KbPolicy>;
+  kbEntryDigests: Map<string, string>;
+  mandatoryKbEntries: MandatoryKbPolicyItem[];
+  mandatoryKbDigest: string;
 }> {
   const records = new Map<string, FactRecord>(),
     quotes = new Map<string, string>(),
@@ -533,7 +546,14 @@ async function loadFactContext(
     kbMediaFileErrors = new Map<string, string>(),
     kbRecords: OutlineKbRecordSummary[] = [],
     kbRecordHasFiles = new Map<string, boolean>(),
-    kbMaterials = new Map<string, KbEntry>();
+    kbMaterials = new Map<string, KbEntry>(),
+    kbPolicies = new Map<string, KbPolicy>(),
+    kbEntryDigests = new Map<string, string>(),
+    mandatoryKbEntries: MandatoryKbPolicyItem[] = [],
+    kbPolicyErrors: Array<{ kbId?: string; reason: string }> = [],
+    policyItemsForDigest: Array<
+      Pick<MandatoryKbPolicyItem, "id" | "kind" | "policy" | "entryDigest">
+    > = [];
   let subject: KbEntry | undefined,
     identity:
       | {
@@ -555,6 +575,31 @@ async function loadFactContext(
       subject = currentSubject;
       for (const record of health.records) {
         records.set(record.id, record);
+        const policy = entryPolicy(record.fields);
+        const digest = kbEntryContentDigest(record);
+        kbPolicies.set(record.id, policy);
+        kbEntryDigests.set(record.id, digest);
+        policyItemsForDigest.push({
+          id: record.id,
+          kind: "record",
+          policy,
+          entryDigest: digest,
+        });
+        if (policy.inclusion === "always") {
+          let ineligibleReason: string | undefined;
+          if (record.validity === "expired") ineligibleReason = "证据在截标日已过期";
+          else if (record.subject === "forbidden") ineligibleReason = "证据持证方属于禁用主体";
+          else if (record.subject === "mismatch") ineligibleReason = "证据持证方与本企业或允许的第三方不符";
+          mandatoryKbEntries.push({
+            id: record.id,
+            kind: "record",
+            title: String(record.fields.title ?? record.id),
+            policy,
+            entryDigest: digest,
+            eligible: ineligibleReason === undefined,
+            ...(ineligibleReason ? { ineligibleReason } : {}),
+          });
+        }
         const files = asStringList(record.fields.files);
         const hasFiles = files.length > 0;
         kbRecordHasFiles.set(record.id, hasFiles);
@@ -600,6 +645,26 @@ async function loadFactContext(
       }
       for (const material of health.materials ?? []) {
         kbMaterials.set(material.id, material);
+        const policy = entryPolicy(material.fields);
+        const digest = kbEntryContentDigest(material);
+        kbPolicies.set(material.id, policy);
+        kbEntryDigests.set(material.id, digest);
+        policyItemsForDigest.push({
+          id: material.id,
+          kind: "material",
+          policy,
+          entryDigest: digest,
+        });
+        if (policy.inclusion === "always") {
+          mandatoryKbEntries.push({
+            id: material.id,
+            kind: "material",
+            title: String(material.fields.title ?? material.id),
+            policy,
+            entryDigest: digest,
+            eligible: true,
+          });
+        }
         const files = asStringList(material.fields.files);
         const hasFiles = files.length > 0;
         kbRecordHasFiles.set(material.id, hasFiles);
@@ -641,6 +706,14 @@ async function loadFactContext(
         ),
         thirdPartyCreditCodes,
       };
+      for (const issue of health.issues) {
+        if (issue.code === "policy_invalid" || issue.code === "entry_malformed") {
+          kbPolicyErrors.push({
+            ...(issue.id ? { kbId: issue.id } : {}),
+            reason: issue.message,
+          });
+        }
+      }
       const physicalVaultRoot = await realpath(kb.vaultRoot(project.vaultId));
       const checkedMediaRefs = new Set<string>();
       for (const reference of references) {
@@ -684,6 +757,7 @@ async function loadFactContext(
       }
     } catch (error) {
       knowledgeError = error instanceof Error ? error.message : String(error);
+      kbPolicyErrors.push({ reason: `关联知识库无法读取：${knowledgeError}` });
       if (strict)
         throw new Error(`无法读取投标关联的知识库：${knowledgeError}`);
     }
@@ -701,6 +775,7 @@ async function loadFactContext(
       if (strict) throw error;
     }
   }
+  const mandatoryKbDigest = computeMandatoryKbDigest(policyItemsForDigest);
   return {
     context: {
       deadline: project.deadline,
@@ -711,11 +786,16 @@ async function loadFactContext(
     },
     ...(identity ? { identity } : {}),
     ...(knowledgeError ? { knowledgeError } : {}),
+    kbPolicyErrors,
     quoteErrors,
     kbMediaFileErrors,
     kbRecords,
     kbRecordHasFiles,
     kbMaterials,
+    kbPolicies,
+    kbEntryDigests,
+    mandatoryKbEntries,
+    mandatoryKbDigest,
   };
 }
 
@@ -854,13 +934,15 @@ async function resolveOperations(
   facts: Map<AgentEdit, FactResolution>;
   images: Map<AgentEdit, Uint8Array>;
   markdownImages: Map<AgentEdit, Uint8Array[]>;
+  kbCopies: Map<AgentEdit, ResolvedKbCopy>;
   resolutionErrors: Map<number, string>;
 }> {
   const { context, knowledgeError, quoteErrors } = loadedFacts;
   const resolvedOperations: AgentEdit[] = [];
   const facts = new Map<AgentEdit, FactResolution>(),
     images = new Map<AgentEdit, Uint8Array>(),
-    markdownImages = new Map<AgentEdit, Uint8Array[]>();
+    markdownImages = new Map<AgentEdit, Uint8Array[]>(),
+    kbCopies = new Map<AgentEdit, ResolvedKbCopy>();
   const resolutionErrors = new Map<number, string>();
   const add = (operation: AgentEdit, value: FactResolution) => {
     if (value.sources.length)
@@ -966,6 +1048,101 @@ async function resolveOperations(
         resolvedOperations.push(operation);
         continue;
       }
+      if (operation.op === "copy_from_kb") {
+        if (operation.thirdPartyHolder !== undefined) {
+          throw new Error("copy_from_kb 不支持 thirdPartyHolder（写作素材无持证主体）");
+        }
+        if (operation.position !== "before" && operation.position !== "after") {
+          throw new Error("copy_from_kb 的 position 必须为 before 或 after");
+        }
+        if (typeof operation.kbId !== "string" || !/^[\p{L}\p{N}-]+$/u.test(operation.kbId)) {
+          throw new Error("copy_from_kb 的 kbId 无效");
+        }
+        if (!project.vaultId) {
+          throw new Error("copy_from_kb 需要项目关联企业知识库");
+        }
+        if (knowledgeError) {
+          throw new Error(`无法读取投标关联的知识库：${knowledgeError}`);
+        }
+        const material = context.materials?.get(operation.kbId);
+        if (!material) {
+          if (context.records.has(operation.kbId)) {
+            throw new Error(
+              `条目 ${operation.kbId} 是证据记录（record），请改用 {{record:${operation.kbId}.<字段>}} 或 insert_image 引用`,
+            );
+          }
+          throw new Error(`知识库写作素材不存在：${operation.kbId}`);
+        }
+        let markdown = material.body;
+        if (!markdown.trim()) {
+          const imageFiles = asStringList(material.fields.files).filter((file) =>
+            /\.(png|jpe?g|gif|bmp|tif|tiff|webp)$/i.test(file),
+          );
+          if (imageFiles.length === 0) {
+            throw new Error(`知识库写作素材「${operation.kbId}」正文为空且无可用图片，无法复制`);
+          }
+          markdown = imageFiles
+            .map((rel, idx) => `![附图${idx + 1}](kb:${material.id}/${rel})`)
+            .join("\n\n");
+        }
+        const normalizeCopyImageHref = (rawHref: string): string => {
+          const unwrapped = rawHref.trim().replace(/^<|>$/g, "").trim();
+          if (unwrapped.startsWith("kb:")) return unwrapped;
+          if (/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(unwrapped) || path.isAbsolute(unwrapped) || unwrapped.includes("\\")) {
+            throw new Error(`知识库素材中的图片路径不支持外部或绝对路径：${rawHref}`);
+          }
+          let decoded: string;
+          try {
+            decoded = decodeURIComponent(unwrapped);
+          } catch {
+            throw new Error(`知识库素材中的图片路径包含无效百分号编码：${rawHref}`);
+          }
+          const cleaned = decoded.replace(/^(?:\.\.?\/)+/, "");
+          if (
+            !cleaned.startsWith("files/") ||
+            cleaned.split("/").some((part) => part === "." || part === "..")
+          ) {
+            throw new Error(`知识库素材中的图片路径必须指向库内 files/ 目录：${rawHref}`);
+          }
+          return `kb:${material.id}/${cleaned}`;
+        };
+        const imageRefs = markdownImageTokens(markdown).images;
+        const copyImages: Uint8Array[] = [];
+        const mediaSources: FactSource[] = [];
+        const mediaHashes: string[] = [];
+        for (const [imageIndex, image] of imageRefs.entries()) {
+          const kbHref = normalizeCopyImageHref(image.href);
+          const resolvedImg = await kbImage(
+            host,
+            project,
+            context,
+            kbHref,
+            undefined,
+            imageIndex,
+          );
+          copyImages.push(resolvedImg.bytes);
+          mediaSources.push(resolvedImg.source);
+          mediaHashes.push(sha256Hex(resolvedImg.bytes));
+          add(operation, {
+            value: "",
+            sources: [resolvedImg.source],
+            spans: [],
+            verified: resolvedImg.source.verified,
+          });
+        }
+        kbCopies.set(operation, {
+          kbId: material.id,
+          kbKind: "material",
+          sourceDigest: kbEntryContentDigest(material),
+          mode: "markdown",
+          markdown,
+          images: copyImages,
+          mediaSources,
+          mediaHashes,
+        });
+        resolvedOperations.push(operation);
+        continue;
+      }
       if (operation.op === "replace" || operation.op === "set_cell") {
         if (typeof operation.value === "string") {
           operation.value = resolveText(operation, operation.value);
@@ -1018,6 +1195,7 @@ async function resolveOperations(
     facts,
     images,
     markdownImages,
+    kbCopies,
     resolutionErrors,
   };
 }
@@ -1196,13 +1374,14 @@ async function anchorAt(
 async function resolveOutlineKbMediaStates(
   host: HostPort,
   vaultId: string | null,
-  outline: OutlineDocument,
+  outline: OutlineDocument | null,
   records: ReadonlyMap<string, FactRecord>,
   materials?: ReadonlyMap<string, KbEntry>,
+  extraKbIds?: Iterable<string>,
 ): Promise<Map<string, OutlineKbMediaState>> {
   const result = new Map<string, OutlineKbMediaState>();
-  const boundIds = new Set<string>();
-  for (const node of outline.nodes) {
+  const boundIds = new Set<string>(extraKbIds ?? []);
+  for (const node of outline?.nodes ?? []) {
     for (const binding of node.evidence ?? []) {
       if (binding.source === "kb") boundIds.add(binding.ref);
     }
@@ -1346,6 +1525,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     root,
     vaultId: project.vaultId,
     deadline: project.deadline,
+    mandatoryKbDigest: loaded.mandatoryKbDigest,
   };
   const outlineConfirmation = await evaluateOutlineConfirmation({
     outlineState: outline,
@@ -1354,18 +1534,37 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     secret,
     context: reviewContext,
   });
+  const kbExclusions = await evaluateKbExclusions({
+    exclusions: ledger.kbExclusions,
+    root,
+    secret,
+    context: {
+      vaultId: project.vaultId,
+      deadline: project.deadline,
+    },
+    currentEntryDigests: loaded.kbEntryDigests,
+  });
   const materialStates =
     outline.kind === "value"
       ? await resolveOutlineMaterialStates(host, root, outline.outline)
       : new Map<string, OutlineMaterialState>();
+  const activeCopyKbIds = (ledger.kbCopies ?? [])
+    .filter((item) => item && typeof item === "object" && item.status !== "removed")
+    .map((item) => item.kbId);
   const kbRecordMediaStates =
-    outline.kind === "value"
+    outline.kind === "value" ||
+    loaded.mandatoryKbEntries.length > 0 ||
+    activeCopyKbIds.length > 0
       ? await resolveOutlineKbMediaStates(
           host,
           project.vaultId,
-          outline.outline,
+          outline.kind === "value" ? outline.outline : null,
           loaded.context.records,
           loaded.kbMaterials,
+          [
+            ...loaded.mandatoryKbEntries.map((entry) => entry.id),
+            ...activeCopyKbIds,
+          ],
         )
       : new Map<string, OutlineKbMediaState>();
   const outlineResults = await checkOutlineConsistency({
@@ -1378,6 +1577,11 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     kbMaterialIds: new Set(loaded.kbMaterials.keys()),
     kbRecordMediaStates,
     materialStates,
+    mandatoryKbEntries: loaded.mandatoryKbEntries,
+    kbPolicies: loaded.kbPolicies,
+    kbEntryDigests: loaded.kbEntryDigests,
+    excludedKbIds: kbExclusions.validIds,
+    kbPolicyErrors: loaded.kbPolicyErrors,
   });
   const outlineView = buildOutlineView({
     outlineState: outline,
@@ -1418,6 +1622,12 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     new Map(volumes.map((item) => [item.name, item.draft])),
     coveredIds,
   );
+  const allOutlineInvalidAuths = [
+    ...(outlineConfirmation.invalidAuthorization
+      ? [outlineConfirmation.invalidAuthorization]
+      : []),
+    ...kbExclusions.invalidAuthorizations,
+  ];
   const volumeNames = new Set(volumes.map((item) => item.name));
   const reports: DraftCheckReport[] = [];
   for (const [index, item] of volumes.entries()) {
@@ -1442,8 +1652,8 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
         includeOrphanCoverage: index === 0,
         outline: {
           C17: c17ForVolume,
-          ...(index === 0 && outlineConfirmation.invalidAuthorization
-            ? { invalidAuthorization: outlineConfirmation.invalidAuthorization }
+          ...(index === 0 && allOutlineInvalidAuths.length > 0
+            ? { invalidAuthorizations: allOutlineInvalidAuths }
             : {}),
         },
         ...(loaded.identity ? { identity: loaded.identity } : {}),
@@ -1477,7 +1687,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     summary.blockingCounts.C14 = requirementResults.C14.length;
     summary.counts.C15 =
       orphanCoverage.invalidAuthorizations.length +
-      (outlineConfirmation.invalidAuthorization ? 1 : 0) +
+      allOutlineInvalidAuths.length +
       (unresolvedIncident ? 1 : 0);
     summary.blockingCounts.C15 = summary.counts.C15;
     summary.counts.C17 = outlineResults.length;
@@ -1493,6 +1703,8 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
       materials,
       facts,
       loaded.identity,
+      loaded.mandatoryKbDigest,
+      loaded.kbPolicyErrors,
       volumes.map((item) => [
         item.name,
         sha256Hex(item.draft),
@@ -1515,6 +1727,9 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     outlineSummary: outlineView.summary,
     materials,
     kbRecords: loaded.kbRecords,
+    mandatoryKbDigest: loaded.mandatoryKbDigest,
+    mandatoryKbEntries: loaded.mandatoryKbEntries,
+    kbExclusions,
     coverageSummary: {
       validMarks: validCoverageMarks,
       expiredIds: [...expiredCoverageIds],
@@ -1723,6 +1938,7 @@ async function diagnoseEditFailure(input: {
   operations: AgentEdit[];
   images: Map<AgentEdit, Uint8Array>;
   markdownImages: Map<AgentEdit, Uint8Array[]>;
+  kbCopies?: ReadonlyMap<AgentEdit, ResolvedKbCopy>;
   facts: ReadonlyMap<AgentEdit, FactResolution>;
   resolutionErrors?: ReadonlyMap<number, string>;
   reason: string;
@@ -1736,6 +1952,7 @@ async function diagnoseEditFailure(input: {
     operations,
     images,
     markdownImages,
+    kbCopies,
     facts,
     resolutionErrors,
     reason,
@@ -1843,7 +2060,9 @@ async function diagnoseEditFailure(input: {
     const hasNewImage =
       operation?.op === "insert_image" ||
       (operation?.op === "insert" &&
-        (markdownImages.get(operation)?.length ?? 0) > 0);
+        (markdownImages.get(operation)?.length ?? 0) > 0) ||
+      (operation?.op === "copy_from_kb" &&
+        (kbCopies?.get(operation)?.images.length ?? 0) > 0);
     try {
       await editBidDraft({
         name,
@@ -1854,6 +2073,7 @@ async function diagnoseEditFailure(input: {
         operations: [operation],
         images,
         markdownImages,
+        kbCopies,
         facts,
       });
       results.push({
@@ -2381,8 +2601,39 @@ export async function runProjectUnlocked(
         context: {
           vaultId: project.vaultId,
           deadline: project.deadline,
+          mandatoryKbDigest: loaded.mandatoryKbDigest,
         },
       });
+      const kbExclusions = await evaluateKbExclusions({
+        exclusions: ledger.kbExclusions,
+        root,
+        secret,
+        context: {
+          vaultId: project.vaultId,
+          deadline: project.deadline,
+        },
+        currentEntryDigests: loaded.kbEntryDigests,
+      });
+      const boundKbIds = new Set<string>();
+      if (outlineState.kind === "value") {
+        for (const node of outlineState.outline.nodes) {
+          if (!node.included) continue;
+          for (const binding of node.evidence ?? []) {
+            if (binding.source === "kb") boundKbIds.add(binding.ref);
+          }
+        }
+      }
+      const mandatoryKb = loaded.mandatoryKbEntries.map((item) => ({
+        id: item.id,
+        kind: item.kind,
+        title: item.title,
+        reuseMode: item.policy.reuseMode,
+        ...(item.policy.applyWhen ? { applyWhen: item.policy.applyWhen } : {}),
+        eligible: item.eligible,
+        ...(item.ineligibleReason ? { ineligibleReason: item.ineligibleReason } : {}),
+        excluded: kbExclusions.validIds.has(item.id),
+        bound: boundKbIds.has(item.id),
+      }));
       const view = buildOutlineView({
         outlineState,
         confirmationStatus: confirmation.status,
@@ -2406,6 +2657,7 @@ export async function runProjectUnlocked(
         summary: view.summary,
         uncoveredRequirementList: view.uncoveredRequirementList,
         materials,
+        mandatoryKb,
       };
     }
 
@@ -2629,6 +2881,7 @@ export async function runProjectUnlocked(
       facts,
       images,
       markdownImages,
+      kbCopies,
       resolutionErrors,
     } = await resolveOperations(host, root, project, operations, loadedFacts);
     const baseBytes = await readBase(root, base);
@@ -2648,6 +2901,7 @@ export async function runProjectUnlocked(
         operations: resolvedOperations,
         images,
         markdownImages,
+        kbCopies,
         facts,
       });
     } catch (error) {
@@ -2661,6 +2915,7 @@ export async function runProjectUnlocked(
         operations: resolvedOperations,
         images,
         markdownImages,
+        kbCopies,
         facts,
         resolutionErrors,
         reason,

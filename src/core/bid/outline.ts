@@ -1,16 +1,23 @@
 import { validatePackageStructure, resolveRelationshipTarget } from "../docx/package-structure.js";
-import { sealRanges, type SealRange } from "../docx/seal-ranges.js";
+import { matchesVerbatimTemplateUnit } from "../docx/compare.js";
+import { sealCopyRanges, sealRanges, type SealRange } from "../docx/seal-ranges.js";
 import { visibleTextPositions } from "../docx/visible-surgery.js";
 import { styleChain, wordStyles, xmlAttributes, type WordStyle, type WordStyles } from "../docx/outline.js";
 import { elementChildren, unescapeXml, xmlElements } from "../docx/xml.js";
 import { sha256Hex } from "../docx/zip.js";
+import type { KbPolicy } from "../kb/types.js";
 import {
   isCurrentAuthorization,
   signAuthorization,
   type SignedAuthorization,
 } from "./authorization.js";
 import { displayedFactValue, type FactSource } from "./facts.js";
-import type { BidLedger, WorkflowMode } from "./project.js";
+import type {
+  BidLedger,
+  KbCopyReceipt,
+  KbExclusionRecord,
+  WorkflowMode,
+} from "./project.js";
 
 export type OutlineNodeKind = "template" | "authored" | "attachment";
 
@@ -84,7 +91,25 @@ export interface OutlineConfirmation {
   confirmedAt: string;
   vaultId: string | null;
   deadline: string;
+  mandatoryKbDigest?: string;
   authorization: SignedAuthorization;
+}
+
+export interface MandatoryKbPolicyItem {
+  id: string;
+  kind: "record" | "material";
+  title: string;
+  policy: KbPolicy;
+  entryDigest: string;
+  eligible: boolean;
+  ineligibleReason?: string;
+}
+
+export interface KbExclusionEvaluation {
+  validIds: Set<string>;
+  staleIds: Set<string>;
+  invalidAuthorizations: Array<{ item: string; reason: string }>;
+  validRecords: Map<string, KbExclusionRecord>;
 }
 
 export type OutlineConfirmationStatus =
@@ -131,7 +156,9 @@ export type OutlineConsistencyIssueKind =
   | "corrupt_draft"
   | "missing_section"
   | "missing_evidence"
-  | "missing_material_file";
+  | "missing_material_file"
+  | "missing_mandatory_kb"
+  | "verbatim_mismatch";
 
 export interface OutlineConsistencyIssue {
   kind: OutlineConsistencyIssueKind;
@@ -909,18 +936,55 @@ export function canonicalOutlineDigest(
   );
 }
 
+/** Canonical SHA256 digest of KB entries carrying inclusion='always' or reuseMode='verbatim'; empty string when none. */
+export function computeMandatoryKbDigest(
+  entries: ReadonlyArray<
+    Pick<MandatoryKbPolicyItem, "id" | "kind" | "policy" | "entryDigest">
+  >,
+): string {
+  const relevant = entries
+    .filter(
+      (entry) =>
+        entry.policy.inclusion === "always" ||
+        entry.policy.reuseMode === "verbatim",
+    )
+    .map((entry) => ({
+      id: entry.id,
+      kind: entry.kind,
+      inclusion: entry.policy.inclusion,
+      reuseMode: entry.policy.reuseMode,
+      ...(entry.policy.applyWhen ? { applyWhen: entry.policy.applyWhen } : {}),
+      entryDigest: entry.entryDigest,
+    }))
+    .sort((a, b) => a.kind.localeCompare(b.kind) || a.id.localeCompare(b.id));
+  if (relevant.length === 0) return "";
+  return sha256Hex(JSON.stringify(relevant));
+}
+
 export function outlineConfirmationFingerprint(
   digest: string,
-  context: { vaultId: string | null; deadline: string },
+  context: { vaultId: string | null; deadline: string; mandatoryKbDigest?: string },
 ): string {
-  return sha256Hex(JSON.stringify([digest, context.vaultId, context.deadline]));
+  return sha256Hex(
+    JSON.stringify([
+      digest,
+      context.vaultId,
+      context.deadline,
+      ...(context.mandatoryKbDigest ? [context.mandatoryKbDigest] : []),
+    ]),
+  );
 }
 
 /** Sign human confirmation for the current outline blueprint and store it in the ledger. */
 export async function confirmOutline(
   ledger: BidLedger,
   outline: OutlineDocument,
-  context: { root: string; vaultId: string | null; deadline: string },
+  context: {
+    root: string;
+    vaultId: string | null;
+    deadline: string;
+    mandatoryKbDigest?: string;
+  },
   secret: Uint8Array,
   confirmedAt: string,
 ): Promise<OutlineConfirmation> {
@@ -929,6 +993,7 @@ export async function confirmOutline(
   const fingerprint = outlineConfirmationFingerprint(digest, {
     vaultId: context.vaultId,
     deadline: context.deadline,
+    mandatoryKbDigest: context.mandatoryKbDigest,
   });
   const authorization = await signAuthorization(secret, {
     kind: "outline_confirm",
@@ -941,19 +1006,22 @@ export async function confirmOutline(
     confirmedAt,
     vaultId: context.vaultId,
     deadline: context.deadline,
+    ...(context.mandatoryKbDigest
+      ? { mandatoryKbDigest: context.mandatoryKbDigest }
+      : {}),
     authorization,
   };
   ledger.outlineConfirmation = confirmation;
   return confirmation;
 }
 
-/** Verify outline confirmation signature and freshness against outline, vaultId and deadline. */
+/** Verify outline confirmation signature and freshness against outline, vaultId, deadline, and mandatory KB policies. */
 export async function evaluateOutlineConfirmation(input: {
   outlineState: OutlineState;
   confirmation: unknown;
   root: string;
   secret: Uint8Array | null;
-  context: { vaultId: string | null; deadline: string };
+  context: { vaultId: string | null; deadline: string; mandatoryKbDigest?: string };
 }): Promise<OutlineConfirmationEvaluation> {
   const { outlineState, confirmation, root, secret, context } = input;
   const hasConfirmation = confirmation !== undefined && confirmation !== null;
@@ -961,6 +1029,7 @@ export async function evaluateOutlineConfirmation(input: {
   let confirmedDigest: string | undefined;
   let confirmedVaultId: string | null | undefined;
   let confirmedDeadline: string | undefined;
+  let confirmedMandatoryKbDigest: string | undefined;
 
   if (hasConfirmation) {
     if (isPlainObject(confirmation)) {
@@ -968,6 +1037,10 @@ export async function evaluateOutlineConfirmation(input: {
       const confirmedAt = confirmation.confirmedAt;
       const vaultId = confirmation.vaultId;
       const deadline = confirmation.deadline;
+      const mandatoryKbDigest = confirmation.mandatoryKbDigest;
+      const validOptionalKbDigest =
+        mandatoryKbDigest === undefined ||
+        (typeof mandatoryKbDigest === "string" && mandatoryKbDigest.length > 0);
       if (
         typeof digest === "string" &&
         digest.length > 0 &&
@@ -976,11 +1049,13 @@ export async function evaluateOutlineConfirmation(input: {
         (vaultId === null || typeof vaultId === "string") &&
         typeof deadline === "string" &&
         deadline.length > 0 &&
+        validOptionalKbDigest &&
         !!secret
       ) {
         const expectedFingerprint = outlineConfirmationFingerprint(digest, {
           vaultId,
           deadline,
+          mandatoryKbDigest: mandatoryKbDigest as string | undefined,
         });
         signatureValid = await isCurrentAuthorization(
           secret,
@@ -996,6 +1071,7 @@ export async function evaluateOutlineConfirmation(input: {
           confirmedDigest = digest;
           confirmedVaultId = vaultId;
           confirmedDeadline = deadline;
+          confirmedMandatoryKbDigest = mandatoryKbDigest as string | undefined;
         }
       }
     }
@@ -1026,7 +1102,8 @@ export async function evaluateOutlineConfirmation(input: {
   if (
     confirmedDigest === currentDigest &&
     confirmedVaultId === context.vaultId &&
-    confirmedDeadline === context.deadline
+    confirmedDeadline === context.deadline &&
+    (confirmedMandatoryKbDigest ?? "") === (context.mandatoryKbDigest ?? "")
   ) {
     return {
       status: "confirmed",
@@ -1042,6 +1119,193 @@ export async function evaluateOutlineConfirmation(input: {
     digest: currentDigest,
     ...(confirmedDigest ? { confirmedDigest } : {}),
   };
+}
+
+export function kbExclusionFingerprint(input: {
+  kbId: string;
+  kind: "record" | "material";
+  reason: string;
+  entryDigest: string;
+  vaultId: string | null;
+  deadline: string;
+}): string {
+  return sha256Hex(
+    JSON.stringify([
+      input.kbId,
+      input.kind,
+      input.reason,
+      input.entryDigest,
+      input.vaultId,
+      input.deadline,
+    ]),
+  );
+}
+
+/** Sign a per-project human exclusion for a mandatory KB entry and store it in the ledger. */
+export async function excludeMandatoryKbEntry(
+  ledger: BidLedger,
+  entry: {
+    kbId: string;
+    kind: "record" | "material";
+    reason: string;
+    entryDigest: string;
+  },
+  context: { root: string; vaultId: string | null; deadline: string },
+  secret: Uint8Array,
+  excludedAt: string,
+): Promise<KbExclusionRecord> {
+  if (!KB_ID_RE.test(entry.kbId)) {
+    throw new Error("排除的知识库条目 ID 无效");
+  }
+  if (entry.kind !== "record" && entry.kind !== "material") {
+    throw new Error("只能排除知识库证据记录或写作素材");
+  }
+  const reason = entry.reason.trim();
+  if (!reason) throw new Error("必须填写不适用该项的原因说明");
+  if (reason.length > 300) throw new Error("排除原因说明不能超过 300 字");
+  if (!entry.entryDigest.trim()) throw new Error("缺少知识库条目摘要");
+  if (!excludedAt.trim()) throw new Error("缺少排除时间");
+
+  const authorization = await signAuthorization(secret, {
+    kind: "kb_exclude",
+    project: context.root,
+    item: entry.kbId,
+    fingerprint: kbExclusionFingerprint({
+      kbId: entry.kbId,
+      kind: entry.kind,
+      reason,
+      entryDigest: entry.entryDigest,
+      vaultId: context.vaultId,
+      deadline: context.deadline,
+    }),
+  });
+  const record: KbExclusionRecord = {
+    kbId: entry.kbId,
+    kind: entry.kind,
+    reason,
+    excludedAt,
+    entryDigest: entry.entryDigest,
+    vaultId: context.vaultId,
+    deadline: context.deadline,
+    authorization,
+  };
+  const next = (ledger.kbExclusions ?? []).filter(
+    (item) => item.kbId !== entry.kbId,
+  );
+  next.push(record);
+  ledger.kbExclusions = next;
+  return record;
+}
+
+/** Remove a per-project exclusion for a mandatory KB entry. */
+export function restoreMandatoryKbEntry(
+  ledger: BidLedger,
+  kbId: string,
+): boolean {
+  const before = ledger.kbExclusions?.length ?? 0;
+  if (!before) return false;
+  const next = ledger.kbExclusions!.filter((item) => item.kbId !== kbId);
+  if (next.length === before) return false;
+  if (next.length === 0) delete ledger.kbExclusions;
+  else ledger.kbExclusions = next;
+  return true;
+}
+
+/** Verify HMAC signatures and current freshness of per-project mandatory-KB exclusions. */
+export async function evaluateKbExclusions(input: {
+  exclusions: unknown;
+  root: string;
+  secret: Uint8Array | null;
+  context: { vaultId: string | null; deadline: string };
+  currentEntryDigests?: ReadonlyMap<string, string>;
+}): Promise<KbExclusionEvaluation> {
+  const validIds = new Set<string>();
+  const staleIds = new Set<string>();
+  const invalidAuthorizations: Array<{ item: string; reason: string }> = [];
+  const validRecords = new Map<string, KbExclusionRecord>();
+  const { exclusions, root, secret, context, currentEntryDigests } = input;
+  if (exclusions === undefined) {
+    return { validIds, staleIds, invalidAuthorizations, validRecords };
+  }
+  if (!Array.isArray(exclusions)) {
+    invalidAuthorizations.push({
+      item: "kb_exclude",
+      reason: "知识库排除授权列表格式无效",
+    });
+    return { validIds, staleIds, invalidAuthorizations, validRecords };
+  }
+  const seenIds = new Set<string>();
+  for (const raw of exclusions) {
+    if (!isPlainObject(raw)) {
+      invalidAuthorizations.push({
+        item: "kb_exclude",
+        reason: "知识库排除授权记录格式无效",
+      });
+      continue;
+    }
+    const kbId = typeof raw.kbId === "string" ? raw.kbId : "";
+    const kind = raw.kind;
+    const reason = typeof raw.reason === "string" ? raw.reason : "";
+    const excludedAt = typeof raw.excludedAt === "string" ? raw.excludedAt : "";
+    const entryDigest =
+      typeof raw.entryDigest === "string" ? raw.entryDigest : "";
+    const vaultId = raw.vaultId;
+    const deadline = typeof raw.deadline === "string" ? raw.deadline : "";
+    if (
+      !kbId ||
+      !KB_ID_RE.test(kbId) ||
+      (kind !== "record" && kind !== "material") ||
+      !reason.trim() ||
+      !excludedAt.trim() ||
+      !entryDigest.trim() ||
+      (vaultId !== null && typeof vaultId !== "string") ||
+      !deadline.trim() ||
+      seenIds.has(kbId)
+    ) {
+      invalidAuthorizations.push({
+        item: kbId || "kb_exclude",
+        reason: seenIds.has(kbId)
+          ? `重复的知识库排除授权记录：${kbId}`
+          : "知识库排除授权记录字段无效",
+      });
+      continue;
+    }
+    seenIds.add(kbId);
+    const sigValid =
+      !!secret &&
+      (await isCurrentAuthorization(secret, raw.authorization, {
+        kind: "kb_exclude",
+        project: root,
+        item: kbId,
+        fingerprint: kbExclusionFingerprint({
+          kbId,
+          kind,
+          reason,
+          entryDigest,
+          vaultId,
+          deadline,
+        }),
+      }));
+    if (!sigValid) {
+      invalidAuthorizations.push({
+        item: kbId,
+        reason: `知识库条目「${kbId}」排除授权签名无效`,
+      });
+      continue;
+    }
+    const currentDigest = currentEntryDigests?.get(kbId);
+    const isFresh =
+      vaultId === context.vaultId &&
+      deadline === context.deadline &&
+      (currentDigest === undefined || currentDigest === entryDigest);
+    if (!isFresh) {
+      staleIds.add(kbId);
+      continue;
+    }
+    validIds.add(kbId);
+    validRecords.set(kbId, raw as unknown as KbExclusionRecord);
+  }
+  return { validIds, staleIds, invalidAuthorizations, validRecords };
 }
 
 function collectSubtreeIds(nodes: readonly OutlineNode[], rootId: string): Set<string> {
@@ -3218,7 +3482,619 @@ function activeDocumentMediaItems(
   return items;
 }
 
-/** Deterministic C17 consistency check against outline.json, active fills/bookmarks and active embedded media. */
+interface DraftProfileSnapshot {
+  excludedSpans: readonly XmlSpan[];
+  paragraphInfos: VisibleBodyParagraphInfo[];
+  normalizedParagraphTexts: string[];
+  activeFragmentByStart: ReadonlyMap<number, ActiveTextFragment>;
+  activeMediaItems: ActiveMediaItem[];
+  activeMediaHashes: string[];
+  activeVolumeFills: BidLedger["fills"][number][];
+  sourceTextSatisfiedInRange: (
+    range: SealRange,
+    src: FactSource,
+    inSection?: (pos: number) => boolean,
+  ) => boolean;
+}
+
+type LoadDraftVolumeResult =
+  | {
+      kind: "ok";
+      docXml: string;
+      activeRangeByName: Map<string, SealRange>;
+      activeCopyRangeByName: Map<string, SealRange>;
+      profiles: DraftProfileSnapshot[];
+      corruptIssues: OutlineConsistencyIssue[];
+    }
+  | {
+      kind: "corrupt";
+      corruptIssues: OutlineConsistencyIssue[];
+    };
+
+function normalizeVerbatimParagraphText(text: string): string {
+  return text.replace(/\r\n/g, "\n").replace(/^（图片待核对\d*）\n?/, "");
+}
+
+function isCopyRangeActiveInProfile(
+  copyRange: SealRange | undefined,
+  excludedSpans: readonly XmlSpan[],
+  inSection?: (pos: number) => boolean,
+): copyRange is SealRange {
+  if (!copyRange) return false;
+  if (
+    isOffsetExcluded(copyRange.startXml, excludedSpans) ||
+    isOffsetExcluded(copyRange.endXml, excludedSpans)
+  ) {
+    return false;
+  }
+  if (
+    inSection &&
+    (!inSection(copyRange.startXml) ||
+      !inSection(Math.max(copyRange.startXml, copyRange.endXml - 1)))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function copyRangeHasContentInProfile(
+  copyRange: SealRange,
+  profile: DraftProfileSnapshot,
+  inSection?: (pos: number) => boolean,
+): boolean {
+  const hasPara = profile.paragraphInfos.some(
+    (para) =>
+      para.start >= copyRange.startXml &&
+      para.start < copyRange.endXml &&
+      (!inSection || inSection(para.start)) &&
+      para.text.trim().length > 0,
+  );
+  if (hasPara) return true;
+  return profile.activeMediaItems.some(
+    (item) =>
+      item.start >= copyRange.startXml &&
+      item.end <= copyRange.endXml &&
+      (!inSection || inSection(item.start)),
+  );
+}
+
+function collectKbMediaHashesForFills(
+  fills: readonly BidLedger["fills"][number][],
+  activeRangeByName: ReadonlyMap<string, SealRange>,
+  activeMediaItems: readonly ActiveMediaItem[],
+  inNodeSection?: (pos: number) => boolean,
+): { volume: string[]; section: string[] } {
+  const volumeByIdx = new Map<number, string>();
+  const sectionByIdx = new Map<number, string>();
+  for (const fill of fills) {
+    const bookmarkName =
+      fill.sealKind === "pending"
+        ? `_Seal_P_${fill.id}`
+        : `_Seal_F_${fill.id}`;
+    const range = activeRangeByName.get(bookmarkName);
+    if (!range) continue;
+    for (let idx = 0; idx < activeMediaItems.length; idx++) {
+      const item = activeMediaItems[idx];
+      if (item.start >= range.startXml && item.end <= range.endXml) {
+        volumeByIdx.set(idx, item.hash);
+        if (!inNodeSection || inNodeSection(item.start)) {
+          sectionByIdx.set(idx, item.hash);
+        }
+      }
+    }
+  }
+  return {
+    volume: [...volumeByIdx.values()],
+    section: [...sectionByIdx.values()],
+  };
+}
+
+function resolveKbMediaExpectation(input: {
+  kbId: string;
+  kbRecordHasFiles?: ReadonlyMap<string, boolean>;
+  kbRecordMediaStates?: ReadonlyMap<string, OutlineKbMediaState>;
+  kbRecordImageHashes?: ReadonlyMap<string, readonly string[]>;
+  isAttachmentNode?: boolean;
+}): {
+  requireMedia: boolean;
+  expectedKbHashes?: readonly string[];
+  kbMediaError?: string;
+  kbMediaIsNoImages: boolean;
+} {
+  let requireMedia = input.kbRecordHasFiles?.get(input.kbId) === true;
+  let expectedKbHashes: readonly string[] | undefined;
+  let kbMediaError: string | undefined;
+  let kbMediaIsNoImages = false;
+  if (input.kbRecordMediaStates) {
+    const mediaState = input.kbRecordMediaStates.get(input.kbId);
+    if (!mediaState) {
+      kbMediaError = "缺少可核验的知识库记录元数据";
+    } else if (mediaState.kind === "error") {
+      kbMediaError = mediaState.reason;
+    } else if (mediaState.kind === "ok") {
+      requireMedia = true;
+      if (mediaState.hashes.length === 0) {
+        kbMediaError = "知识库记录图片哈希为空";
+      } else {
+        expectedKbHashes = mediaState.hashes;
+      }
+    } else if (mediaState.kind === "no_images") {
+      kbMediaIsNoImages = true;
+      if (requireMedia && input.isAttachmentNode) {
+        kbMediaError = "知识库记录未包含可核验的图片附件";
+      } else {
+        requireMedia = false;
+      }
+    }
+  } else if (input.kbRecordImageHashes?.has(input.kbId)) {
+    const provided = input.kbRecordImageHashes.get(input.kbId)!;
+    requireMedia = true;
+    if (provided.length === 0) {
+      kbMediaError = "知识库记录图片哈希为空";
+    } else {
+      expectedKbHashes = provided;
+    }
+  }
+  return {
+    requireMedia,
+    expectedKbHashes,
+    kbMediaError,
+    kbMediaIsNoImages,
+  };
+}
+
+function verifySingleVerbatimReceipt(
+  receipt: KbCopyReceipt,
+  activeCopyRangeByName: ReadonlyMap<string, SealRange>,
+  profile: DraftProfileSnapshot,
+  expectedDigest: string | undefined,
+  expectedKbHashes: readonly string[] | undefined,
+  inSection?: (pos: number) => boolean,
+): { ok: true } | { ok: false; reason: string } {
+  if (expectedDigest !== undefined && receipt.sourceDigest !== expectedDigest) {
+    return {
+      ok: false,
+      reason: "知识库原文素材在复制后发生变更，需要重新使用 copy_from_kb 复制",
+    };
+  }
+  const copyRange = activeCopyRangeByName.get(`_Seal_C_${receipt.id}`);
+  if (!isCopyRangeActiveInProfile(copyRange, profile.excludedSpans, inSection)) {
+    return {
+      ok: false,
+      reason: "草稿中已复制的原文书签范围缺失、被隐藏或未落在指定章节范围内",
+    };
+  }
+  const hasExpectedUnits =
+    Array.isArray(receipt.expectedUnits) &&
+    receipt.expectedUnits.some((u) => normalizeVerbatimParagraphText(u).trim().length > 0);
+  const requiredReceiptMedia = receipt.mediaHashes ?? [];
+  if (
+    !hasExpectedUnits &&
+    requiredReceiptMedia.length === 0 &&
+    !(expectedKbHashes && expectedKbHashes.length > 0)
+  ) {
+    return {
+      ok: false,
+      reason: "原文复制凭据未记录可核验内容",
+    };
+  }
+  const copyParagraphs = profile.paragraphInfos
+    .filter(
+      (para) =>
+        para.start >= copyRange.startXml &&
+        para.start < copyRange.endXml &&
+        (!inSection || inSection(para.start)),
+    )
+    .map((para) => normalizeVerbatimParagraphText(para.text));
+  const copyMediaHashes = profile.activeMediaItems
+    .filter(
+      (item) =>
+        item.start >= copyRange.startXml &&
+        item.end <= copyRange.endXml &&
+        (!inSection || inSection(item.start)),
+    )
+    .map((item) => item.hash);
+
+  let cursor = 0;
+  for (const unit of receipt.expectedUnits ?? []) {
+    const normalizedUnit = normalizeVerbatimParagraphText(unit);
+    if (!normalizedUnit.trim()) continue;
+    let foundAt = -1;
+    for (let i = cursor; i < copyParagraphs.length; i++) {
+      if (matchesVerbatimTemplateUnit(normalizedUnit, copyParagraphs[i])) {
+        foundAt = i;
+        break;
+      }
+    }
+    if (foundAt < 0) {
+      return {
+        ok: false,
+        reason:
+          "草稿中已复制的原文内容缺失或静态条款被改写（仅允许填写空白/括号占位符与标黄）",
+      };
+    }
+    cursor = foundAt + 1;
+  }
+  if (
+    requiredReceiptMedia.length > 0 &&
+    countMissingExpectedHashes(requiredReceiptMedia, copyMediaHashes) > 0
+  ) {
+    return {
+      ok: false,
+      reason: "草稿中已复制的原文附件图片缺失",
+    };
+  }
+  if (
+    expectedKbHashes &&
+    expectedKbHashes.length > 0 &&
+    countMissingExpectedHashes(expectedKbHashes, copyMediaHashes) > 0
+  ) {
+    return {
+      ok: false,
+      reason: "草稿中已复制的原文附件图片与当前知识库版本不一致或缺失",
+    };
+  }
+  return { ok: true };
+}
+
+function verifyVerbatimCopyReceipt(
+  receipts: readonly KbCopyReceipt[],
+  volumeName: string,
+  kbId: string,
+  expectedDigest: string | undefined,
+  activeCopyRangeByName: ReadonlyMap<string, SealRange>,
+  profile: DraftProfileSnapshot,
+  expectedKbHashes: readonly string[] | undefined,
+  inSection?: (pos: number) => boolean,
+): { ok: true } | { ok: false; reason: string; copiedButMismatch: boolean } {
+  const activeForKb = receipts.filter(
+    (item) =>
+      item &&
+      typeof item === "object" &&
+      item.draft === volumeName &&
+      item.kbId === kbId &&
+      item.status !== "removed",
+  );
+  if (activeForKb.length === 0) {
+    return {
+      ok: false,
+      reason: "未通过 copy_from_kb 原文复制",
+      copiedButMismatch: false,
+    };
+  }
+  let lastReason = "知识库原文素材核验未通过";
+  for (const receipt of activeForKb) {
+    const res = verifySingleVerbatimReceipt(
+      receipt,
+      activeCopyRangeByName,
+      profile,
+      expectedDigest,
+      expectedKbHashes,
+      inSection,
+    );
+    if (res.ok) return { ok: true };
+    lastReason = res.reason;
+  }
+  return {
+    ok: false,
+    reason: lastReason,
+    copiedButMismatch: true,
+  };
+}
+
+async function loadDraftVolumeSnapshots(
+  volumeName: string,
+  draftBytes: Uint8Array,
+  ledger: BidLedger,
+): Promise<LoadDraftVolumeResult> {
+  let parts: Map<string, Uint8Array>;
+  try {
+    parts = await validatePackageStructure(draftBytes);
+  } catch (error) {
+    return {
+      kind: "corrupt",
+      corruptIssues: [
+        {
+          kind: "corrupt_draft",
+          draft: volumeName,
+          title: volumeName,
+          reason: `分册「${volumeName}」结构损坏，无法核对大纲一致性：${error instanceof Error ? error.message : String(error)}`,
+          suggestion: "请修复分册文档结构后重新检查。",
+        },
+      ],
+    };
+  }
+
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const docXml = decoder.decode(parts.get("word/document.xml")!);
+  let stylesXml: string;
+  try {
+    stylesXml = resolveStylesXml(parts);
+  } catch (error) {
+    return {
+      kind: "corrupt",
+      corruptIssues: [
+        {
+          kind: "corrupt_draft",
+          draft: volumeName,
+          title: volumeName,
+          reason: `分册「${volumeName}」样式部件不可读，无法核验大纲与证据可见性：${error instanceof Error ? error.message : String(error)}`,
+          suggestion: "请修复分册样式定义后重新检查。",
+        },
+      ],
+    };
+  }
+
+  const activeRangeByName = new Map<string, SealRange>();
+  try {
+    for (const range of sealRanges(docXml)) {
+      activeRangeByName.set(range.name, range);
+    }
+  } catch {
+    /* Malformed bookmarks are also flagged by C10; leave activeRangeByName empty so missing evidence is caught conservatively. */
+  }
+  const activeCopyRangeByName = new Map<string, SealRange>();
+  try {
+    for (const range of sealCopyRanges(docXml)) {
+      activeCopyRangeByName.set(range.name, range);
+    }
+  } catch {
+    /* Malformed copy bookmarks are also flagged by C10; leave activeCopyRangeByName empty so missing/tampered copies fail closed. */
+  }
+
+  const profilesResult = alternateContentProfiles(docXml, stylesXml);
+  if (profilesResult.kind === "error") {
+    return {
+      kind: "corrupt",
+      corruptIssues: [
+        {
+          kind: "corrupt_draft",
+          draft: volumeName,
+          title: volumeName,
+          reason: `分册「${volumeName}」无法完成大纲一致性核验：${profilesResult.reason}`,
+          suggestion:
+            "请清理或扁平化分册中复杂的 mc:AlternateContent 兼容分支后重新检查。",
+        },
+      ],
+    };
+  }
+
+  const docVisibleTokens = visibleTextPositions(docXml);
+  const visibilityByProjectedStyles = new Map<string, StyleVisibilityResult>();
+  const profiles: DraftProfileSnapshot[] = [];
+  const corruptIssues: OutlineConsistencyIssue[] = [];
+
+  for (const profile of profilesResult.profiles) {
+    let visibilityResult = visibilityByProjectedStyles.get(
+      profile.projectedStylesXml,
+    );
+    if (!visibilityResult) {
+      visibilityResult = parseStyleVisibility(profile.projectedStylesXml);
+      visibilityByProjectedStyles.set(
+        profile.projectedStylesXml,
+        visibilityResult,
+      );
+    }
+    if (visibilityResult.kind === "error") {
+      corruptIssues.push({
+        kind: "corrupt_draft",
+        draft: volumeName,
+        title: volumeName,
+        reason: `分册「${volumeName}」样式表损坏或存在继承循环，无法可靠核验大纲与证据可见性：${visibilityResult.reason}`,
+        suggestion: "请修复分册样式定义后重新检查。",
+      });
+      continue;
+    }
+    const styleVisibility = visibilityResult.visibility;
+    const excludedSpans = profile.excludedSpans;
+    const activeTextFragments: ActiveTextFragment[] = [];
+    const projectionErrors: string[] = [];
+    const paragraphInfos = visibleBodyNonTocParagraphInfos(
+      docXml,
+      styleVisibility,
+      excludedSpans,
+      activeTextFragments,
+      projectionErrors,
+    );
+    if (projectionErrors.length > 0) {
+      corruptIssues.push({
+        kind: "corrupt_draft",
+        draft: volumeName,
+        title: volumeName,
+        reason: `分册「${volumeName}」无法可靠投影大纲章节结构：${projectionErrors[0]}`,
+        suggestion: "请先接受或清理文档中的段落标记修订后再重新检查。",
+      });
+      continue;
+    }
+    const activeFragmentByStart = new Map<number, ActiveTextFragment>();
+    for (const frag of activeTextFragments) {
+      activeFragmentByStart.set(frag.start, frag);
+    }
+    const sourceTextSatisfiedInRange = (
+      range: SealRange,
+      src: FactSource,
+      inSection?: (pos: number) => boolean,
+    ): boolean => {
+      const expected = displayedFactValue(src).replace(/\r\n/g, "\n");
+      if (!expected.trim()) return false;
+      if (src.rangeSpan) {
+        const { start: relStart, end: relEnd } = src.rangeSpan;
+        if (
+          relStart < 0 ||
+          relEnd <= relStart ||
+          range.start + relEnd > range.end
+        ) {
+          return false;
+        }
+        const absStart = range.start + relStart;
+        const absEnd = range.start + relEnd;
+        let collected = "";
+        for (const tok of docVisibleTokens) {
+          if (tok.end <= absStart) continue;
+          if (tok.start >= absEnd) break;
+          if (
+            tok.element.start < range.startXml ||
+            tok.element.end > range.endXml
+          ) {
+            return false;
+          }
+          if (inSection && !inSection(tok.element.start)) return false;
+          if (!activeFragmentByStart.has(tok.element.start)) return false;
+          const sliceStart = Math.max(0, absStart - tok.start);
+          const sliceEnd = Math.min(tok.text.length, absEnd - tok.start);
+          collected += tok.text.slice(sliceStart, sliceEnd);
+        }
+        return collected.replace(/\r\n/g, "\n") === expected;
+      }
+      if (
+        inSection &&
+        (!inSection(range.startXml) ||
+          !inSection(Math.max(range.startXml, range.endXml - 1)))
+      ) {
+        return false;
+      }
+      let visibleText = "";
+      for (const frag of activeTextFragments) {
+        if (frag.start < range.startXml || frag.end > range.endXml) continue;
+        if (inSection && !inSection(frag.start)) continue;
+        visibleText += frag.text;
+      }
+      return visibleText.replace(/\r\n/g, "\n").includes(expected);
+    };
+    const activeMediaItems = activeDocumentMediaItems(
+      parts,
+      styleVisibility,
+      excludedSpans,
+    );
+    const activeVolumeFills = ledger.fills.filter((fill) => {
+      if (
+        !fill ||
+        typeof fill !== "object" ||
+        fill.draft !== volumeName ||
+        fill.status === "removed"
+      ) {
+        return false;
+      }
+      const range = activeRangeByName.get(
+        fill.sealKind === "pending" ? `_Seal_P_${fill.id}` : `_Seal_F_${fill.id}`,
+      );
+      return (
+        range !== undefined &&
+        !isOffsetExcluded(range.startXml, excludedSpans) &&
+        !isOffsetExcluded(range.endXml, excludedSpans)
+      );
+    });
+    profiles.push({
+      excludedSpans,
+      paragraphInfos,
+      normalizedParagraphTexts: paragraphInfos.map((para) =>
+        normalizeVerbatimParagraphText(para.text),
+      ),
+      activeFragmentByStart,
+      activeMediaItems,
+      activeMediaHashes: activeMediaItems.map((item) => item.hash),
+      activeVolumeFills,
+      sourceTextSatisfiedInRange,
+    });
+  }
+
+  return {
+    kind: "ok",
+    docXml,
+    activeRangeByName,
+    activeCopyRangeByName,
+    profiles,
+    corruptIssues,
+  };
+}
+
+async function collectVerbatimReceiptIssues(input: {
+  receipts: readonly KbCopyReceipt[];
+  drafts: ReadonlyMap<string, Uint8Array>;
+  ledger: BidLedger;
+  loadedVolumes: Map<string, LoadDraftVolumeResult>;
+  emittedVerbatimKeys: Set<string>;
+  kbPolicies?: ReadonlyMap<string, KbPolicy>;
+  kbEntryDigests?: ReadonlyMap<string, string>;
+  kbRecordHasFiles?: ReadonlyMap<string, boolean>;
+  kbRecordMediaStates?: ReadonlyMap<string, OutlineKbMediaState>;
+  kbRecordImageHashes?: ReadonlyMap<string, readonly string[]>;
+  issues: OutlineConsistencyIssue[];
+}): Promise<void> {
+  const seenCorruptDrafts = new Set<string>(input.loadedVolumes.keys());
+  for (const receipt of input.receipts) {
+    if (
+      !receipt ||
+      typeof receipt !== "object" ||
+      receipt.status === "removed" ||
+      input.kbPolicies?.get(receipt.kbId)?.reuseMode !== "verbatim"
+    ) {
+      continue;
+    }
+    const draftBytes = input.drafts.get(receipt.draft);
+    if (!draftBytes) continue;
+    const dedupeKey = `${receipt.draft}|${receipt.kbId}`;
+    if (input.emittedVerbatimKeys.has(dedupeKey)) continue;
+
+    let loaded = input.loadedVolumes.get(receipt.draft);
+    if (!loaded) {
+      loaded = await loadDraftVolumeSnapshots(receipt.draft, draftBytes, input.ledger);
+      input.loadedVolumes.set(receipt.draft, loaded);
+    }
+    if (!seenCorruptDrafts.has(receipt.draft)) {
+      seenCorruptDrafts.add(receipt.draft);
+      for (const issue of loaded.corruptIssues) input.issues.push(issue);
+    }
+    if (loaded.kind === "corrupt" || loaded.profiles.length === 0) continue;
+
+    const mediaExp = resolveKbMediaExpectation({
+      kbId: receipt.kbId,
+      kbRecordHasFiles: input.kbRecordHasFiles,
+      kbRecordMediaStates: input.kbRecordMediaStates,
+      kbRecordImageHashes: input.kbRecordImageHashes,
+      isAttachmentNode: false,
+    });
+    if (mediaExp.kbMediaError) {
+      input.emittedVerbatimKeys.add(dedupeKey);
+      input.issues.push({
+        kind: "verbatim_mismatch",
+        draft: receipt.draft,
+        source: "kb",
+        ref: receipt.kbId,
+        title: receipt.kbId,
+        reason: `「原文照搬」素材「${receipt.kbId}」无法核验原图：${mediaExp.kbMediaError}`,
+        suggestion: `请检查知识库素材 ${receipt.kbId} 的附件图片完整性并重新调用 copy_from_kb。`,
+      });
+      continue;
+    }
+
+    const expectedDigest = input.kbEntryDigests?.get(receipt.kbId);
+    for (const profile of loaded.profiles) {
+      const res = verifySingleVerbatimReceipt(
+        receipt,
+        loaded.activeCopyRangeByName,
+        profile,
+        expectedDigest,
+        mediaExp.expectedKbHashes,
+      );
+      if (!res.ok) {
+        input.emittedVerbatimKeys.add(dedupeKey);
+        input.issues.push({
+          kind: "verbatim_mismatch",
+          draft: receipt.draft,
+          source: "kb",
+          ref: receipt.kbId,
+          title: receipt.kbId,
+          reason: `分册「${receipt.draft}」中通过 copy_from_kb 复制的「原文照搬」素材「${receipt.kbId}」未通过原文核验：${res.reason}`,
+          suggestion: `请使用 copy_from_kb(kbId="${receipt.kbId}") 重新原文复制该素材，仅填写其中的空白或括号占位符。`,
+        });
+        break;
+      }
+    }
+  }
+}
+
+/** Deterministic C17 consistency check against outline.json, mandatory KB policies, active fills/bookmarks and active embedded media. */
 export async function checkOutlineConsistency(input: {
   outlineState: OutlineState;
   confirmationStatus: OutlineConfirmationStatus;
@@ -3230,11 +4106,279 @@ export async function checkOutlineConsistency(input: {
   kbRecordImageHashes?: ReadonlyMap<string, readonly string[]>;
   kbRecordMediaStates?: ReadonlyMap<string, OutlineKbMediaState>;
   materialStates?: ReadonlyMap<string, OutlineMaterialState>;
+  mandatoryKbEntries?: readonly MandatoryKbPolicyItem[];
+  kbPolicies?: ReadonlyMap<string, KbPolicy>;
+  kbEntryDigests?: ReadonlyMap<string, string>;
+  excludedKbIds?: ReadonlySet<string>;
+  kbPolicyErrors?: readonly { kbId?: string; reason: string }[];
 }): Promise<OutlineConsistencyIssue[]> {
   const { outlineState, confirmationStatus, workflowMode, drafts, ledger } = input;
-  if (outlineState.kind === "missing") return [];
+  const activeMandatory = (input.mandatoryKbEntries ?? []).filter(
+    (item) =>
+      item.policy.inclusion === "always" &&
+      !input.excludedKbIds?.has(item.id),
+  );
+  const policyErrorIssues: OutlineConsistencyIssue[] = (input.kbPolicyErrors ?? []).map((err) => ({
+    kind: "missing_mandatory_kb",
+    source: "kb",
+    ...(err.kbId ? { ref: err.kbId } : {}),
+    title: err.kbId ?? "知识库策略",
+    reason: `知识库条目或策略元数据损坏，无法确认是否存在「必须放入 / 原文照搬」约束：${err.reason}`,
+    suggestion: err.kbId
+      ? `请修复知识库条目 ${err.kbId} 的元数据或策略字段后重试。`
+      : "请恢复或检查投标关联的企业知识库后重试。",
+  }));
+  const receipts = ledger.kbCopies ?? [];
+  const hasActiveVerbatimReceipts = receipts.some(
+    (r) =>
+      r &&
+      typeof r === "object" &&
+      r.status !== "removed" &&
+      input.kbPolicies?.get(r.kbId)?.reuseMode === "verbatim",
+  );
+  const emittedVerbatimKeys = new Set<string>();
+  const loadedVolumeByName = new Map<string, LoadDraftVolumeResult>();
+
+  if (outlineState.kind === "missing") {
+    if (
+      policyErrorIssues.length === 0 &&
+      activeMandatory.length === 0 &&
+      !hasActiveVerbatimReceipts
+    ) {
+      return [];
+    }
+    const issues: OutlineConsistencyIssue[] = [...policyErrorIssues];
+    const volumeSnapshots = new Map<
+      string,
+      Extract<LoadDraftVolumeResult, { kind: "ok" }>
+    >();
+    for (const [volumeName, draftBytes] of drafts) {
+      const loaded = await loadDraftVolumeSnapshots(volumeName, draftBytes, ledger);
+      loadedVolumeByName.set(volumeName, loaded);
+      for (const issue of loaded.corruptIssues) issues.push(issue);
+      if (loaded.kind === "ok" && loaded.profiles.length > 0) {
+        volumeSnapshots.set(volumeName, loaded);
+      }
+    }
+    for (const item of activeMandatory) {
+      if (!item.eligible) {
+        issues.push({
+          kind: "missing_mandatory_kb",
+          source: "kb",
+          ref: item.id,
+          title: item.title,
+          reason: `知识库「必须放入」条目「${item.title}」（${item.id}）当前不可用：${item.ineligibleReason ?? "不符合当前项目要求"}`,
+          suggestion:
+            "请在知识库中心更新该条目的有效期或持证主体，或在工作台明确排除该项。",
+        });
+        continue;
+      }
+      const mediaExp = resolveKbMediaExpectation({
+        kbId: item.id,
+        kbRecordHasFiles: input.kbRecordHasFiles,
+        kbRecordMediaStates: input.kbRecordMediaStates,
+        kbRecordImageHashes: input.kbRecordImageHashes,
+        isAttachmentNode: item.kind === "record",
+      });
+      if (mediaExp.kbMediaError) {
+        issues.push({
+          kind: "missing_mandatory_kb",
+          source: "kb",
+          ref: item.id,
+          title: item.title,
+          reason: `知识库「必须放入」条目「${item.title}」（${item.id}）无法核验原图：${mediaExp.kbMediaError}`,
+          suggestion: `请检查知识库条目 ${item.id} 的附件图片完整性。`,
+        });
+        continue;
+      }
+
+      let satisfied = false;
+      let verbatimFailureReason: string | undefined;
+      let verbatimDraft: string | undefined;
+      for (const [volumeName, snap] of volumeSnapshots) {
+        let allProfilesOk = true;
+        for (const profile of snap.profiles) {
+          if (item.kind === "material" && item.policy.reuseMode === "verbatim") {
+            const res = verifyVerbatimCopyReceipt(
+              receipts,
+              volumeName,
+              item.id,
+              item.entryDigest,
+              snap.activeCopyRangeByName,
+              profile,
+              mediaExp.expectedKbHashes,
+            );
+            if (!res.ok) {
+              allProfilesOk = false;
+              if (res.copiedButMismatch) {
+                verbatimFailureReason = res.reason;
+                verbatimDraft = volumeName;
+              }
+              break;
+            }
+            continue;
+          }
+          if (item.kind === "material") {
+            if (mediaExp.requireMedia) {
+              const matchingFills = profile.activeVolumeFills.filter((fill) =>
+                (fill.sources ?? []).some(
+                  (src) =>
+                    (src.materialId === item.id || src.recordId === item.id) &&
+                    src.media === true,
+                ),
+              );
+              const { volume: volumeKbHashes } = collectKbMediaHashesForFills(
+                matchingFills,
+                snap.activeRangeByName,
+                profile.activeMediaItems,
+              );
+              const mediaOk = mediaExp.expectedKbHashes
+                ? countMissingExpectedHashes(
+                    mediaExp.expectedKbHashes,
+                    volumeKbHashes,
+                  ) === 0
+                : volumeKbHashes.length > 0;
+              if (!mediaOk) {
+                allProfilesOk = false;
+                break;
+              }
+            } else {
+              const hasCopied = receipts.some((r) => {
+                if (
+                  !r ||
+                  typeof r !== "object" ||
+                  r.draft !== volumeName ||
+                  r.kbId !== item.id ||
+                  r.status === "removed" ||
+                  r.sourceDigest !== item.entryDigest
+                ) {
+                  return false;
+                }
+                const copyRange = snap.activeCopyRangeByName.get(`_Seal_C_${r.id}`);
+                return (
+                  isCopyRangeActiveInProfile(copyRange, profile.excludedSpans) &&
+                  copyRangeHasContentInProfile(copyRange, profile)
+                );
+              });
+              const hasFill = profile.activeVolumeFills.some((fill) => {
+                const range = snap.activeRangeByName.get(
+                  fill.sealKind === "pending"
+                    ? `_Seal_P_${fill.id}`
+                    : `_Seal_F_${fill.id}`,
+                );
+                return (
+                  !!range &&
+                  (fill.sources ?? []).some(
+                    (src) =>
+                      (src.materialId === item.id || src.recordId === item.id) &&
+                      src.media !== true &&
+                      profile.sourceTextSatisfiedInRange(range, src),
+                  )
+                );
+              });
+              if (!hasCopied && !hasFill) {
+                allProfilesOk = false;
+                break;
+              }
+            }
+            continue;
+          }
+          const matchingFills = profile.activeVolumeFills.filter((fill) =>
+            (fill.sources ?? []).some(
+              (src) =>
+                (src.recordId === item.id || src.materialId === item.id) &&
+                (!mediaExp.requireMedia || src.media === true),
+            ),
+          );
+          if (!mediaExp.requireMedia) {
+            const textOk = matchingFills.some((fill) => {
+              const range = snap.activeRangeByName.get(
+                fill.sealKind === "pending"
+                  ? `_Seal_P_${fill.id}`
+                  : `_Seal_F_${fill.id}`,
+              );
+              return (
+                !!range &&
+                (fill.sources ?? []).some(
+                  (src) =>
+                    (src.recordId === item.id || src.materialId === item.id) &&
+                    src.media !== true &&
+                    profile.sourceTextSatisfiedInRange(range, src),
+                )
+              );
+            });
+            if (!textOk) {
+              allProfilesOk = false;
+              break;
+            }
+          } else {
+            const { volume: volumeKbHashes } = collectKbMediaHashesForFills(
+              matchingFills,
+              snap.activeRangeByName,
+              profile.activeMediaItems,
+            );
+            const mediaOk = mediaExp.expectedKbHashes
+              ? countMissingExpectedHashes(
+                  mediaExp.expectedKbHashes,
+                  volumeKbHashes,
+                ) === 0
+              : volumeKbHashes.length > 0;
+            if (!mediaOk) {
+              allProfilesOk = false;
+              break;
+            }
+          }
+        }
+        if (allProfilesOk) {
+          satisfied = true;
+          break;
+        }
+      }
+      if (!satisfied) {
+        if (verbatimFailureReason) {
+          if (verbatimDraft) emittedVerbatimKeys.add(`${verbatimDraft}|${item.id}`);
+          issues.push({
+            kind: "verbatim_mismatch",
+            draft: verbatimDraft,
+            source: "kb",
+            ref: item.id,
+            title: item.title,
+            reason: `知识库「必须放入 · 原文照搬」条目「${item.title}」（${item.id}）未通过原文核验：${verbatimFailureReason}`,
+            suggestion: `请使用 copy_from_kb(kbId="${item.id}") 重新原文复制该素材，仅填写其中的空白或括号占位符。`,
+          });
+        } else {
+          issues.push({
+            kind: "missing_mandatory_kb",
+            source: "kb",
+            ref: item.id,
+            title: item.title,
+            reason: `知识库「必须放入」条目「${item.title}」（${item.id}）尚未写入或挂载到任何分册草稿`,
+            suggestion:
+              item.kind === "material"
+                ? `请调用 copy_from_kb(kbId="${item.id}") 将该素材写入草稿，或在工作台大纲页明确排除该项。`
+                : `请在草稿中引用或挂载知识库记录 ${item.id}，或在工作台大纲页明确排除该项。`,
+          });
+        }
+      }
+    }
+    await collectVerbatimReceiptIssues({
+      receipts,
+      drafts,
+      ledger,
+      loadedVolumes: loadedVolumeByName,
+      emittedVerbatimKeys,
+      kbPolicies: input.kbPolicies,
+      kbEntryDigests: input.kbEntryDigests,
+      kbRecordHasFiles: input.kbRecordHasFiles,
+      kbRecordMediaStates: input.kbRecordMediaStates,
+      kbRecordImageHashes: input.kbRecordImageHashes,
+      issues,
+    });
+    return issues;
+  }
   if (outlineState.kind === "error") {
     return [
+      ...policyErrorIssues,
       {
         kind: "corrupt_outline",
         reason: `编制大纲 outline.json 损坏或格式无效：${outlineState.reason}`,
@@ -3243,7 +4387,7 @@ export async function checkOutlineConsistency(input: {
     ];
   }
 
-  const issues: OutlineConsistencyIssue[] = [];
+  const issues: OutlineConsistencyIssue[] = [...policyErrorIssues];
   const outline = outlineState.outline;
   const needsConfirmation =
     confirmationStatus === "stale" ||
@@ -3259,6 +4403,7 @@ export async function checkOutlineConsistency(input: {
     });
   }
 
+  const boundEnabledKbIds = new Set<string>();
   const nodesByVolume = new Map<string, OutlineNode[]>();
   const excludedNodesByVolume = new Map<string, OutlineNode[]>();
   const allNodesByVolume = new Map<string, OutlineNode[]>();
@@ -3272,9 +4417,37 @@ export async function checkOutlineConsistency(input: {
       excludedNodesByVolume.set(node.volume, exList);
       continue;
     }
+    for (const binding of node.evidence ?? []) {
+      if (binding.source === "kb") boundEnabledKbIds.add(binding.ref);
+    }
     const list = nodesByVolume.get(node.volume) ?? [];
     list.push(node);
     nodesByVolume.set(node.volume, list);
+  }
+
+  for (const item of activeMandatory) {
+    if (!item.eligible) {
+      issues.push({
+        kind: "missing_mandatory_kb",
+        source: "kb",
+        ref: item.id,
+        title: item.title,
+        reason: `知识库「必须放入」条目「${item.title}」（${item.id}）当前不可用：${item.ineligibleReason ?? "不符合当前项目要求"}`,
+        suggestion:
+          "请在知识库中心更新该条目的有效期或持证主体，或在工作台大纲页明确排除该项。",
+      });
+      continue;
+    }
+    if (!boundEnabledKbIds.has(item.id)) {
+      issues.push({
+        kind: "missing_mandatory_kb",
+        source: "kb",
+        ref: item.id,
+        title: item.title,
+        reason: `知识库「必须放入」条目「${item.title}」（${item.id}）未挂载到任何启用的大纲章节`,
+        suggestion: `请在大纲编辑器将该条目绑定到启用章节并确认大纲，或明确标记为本标不用。${item.policy.applyWhen ? `（适用条件：${item.policy.applyWhen}）` : ""}`,
+      });
+    }
   }
 
   for (const [volumeName, nodes] of nodesByVolume) {
@@ -3290,43 +4463,26 @@ export async function checkOutlineConsistency(input: {
       continue;
     }
 
-    let parts: Map<string, Uint8Array>;
-    try {
-      parts = await validatePackageStructure(draftBytes);
-    } catch (error) {
-      issues.push({
-        kind: "corrupt_draft",
-        draft: volumeName,
-        title: volumeName,
-        reason: `分册「${volumeName}」结构损坏，无法核对大纲一致性：${error instanceof Error ? error.message : String(error)}`,
-        suggestion: "请修复分册文档结构后重新检查。",
-      });
+    const loadedVolume = await loadDraftVolumeSnapshots(
+      volumeName,
+      draftBytes,
+      ledger,
+    );
+    loadedVolumeByName.set(volumeName, loadedVolume);
+    const seenVolumeIssueKeys = new Set<string>();
+    const pushVolumeIssue = (issue: OutlineConsistencyIssue): void => {
+      const key = `${issue.kind}|${issue.draft ?? ""}|${issue.nodeId ?? ""}|${issue.source ?? ""}|${issue.ref ?? ""}`;
+      if (seenVolumeIssueKeys.has(key)) return;
+      seenVolumeIssueKeys.add(key);
+      issues.push(issue);
+    };
+    for (const issue of loadedVolume.corruptIssues) {
+      pushVolumeIssue(issue);
+    }
+    if (loadedVolume.kind === "corrupt") {
       continue;
     }
-
-    const decoder = new TextDecoder("utf-8", { fatal: true });
-    const docXml = decoder.decode(parts.get("word/document.xml")!);
-    let stylesXml: string;
-    try {
-      stylesXml = resolveStylesXml(parts);
-    } catch (error) {
-      issues.push({
-        kind: "corrupt_draft",
-        draft: volumeName,
-        title: volumeName,
-        reason: `分册「${volumeName}」样式部件不可读，无法核验大纲与证据可见性：${error instanceof Error ? error.message : String(error)}`,
-        suggestion: "请修复分册样式定义后重新检查。",
-      });
-      continue;
-    }
-    const activeRangeByName = new Map<string, SealRange>();
-    try {
-      for (const range of sealRanges(docXml)) {
-        activeRangeByName.set(range.name, range);
-      }
-    } catch {
-      /* Malformed bookmarks are also flagged by C10; leave activeRangeByName empty so missing evidence is caught conservatively. */
-    }
+    const { docXml, activeRangeByName, activeCopyRangeByName, profiles } = loadedVolume;
 
     // Precompute parent->children adjacency (in outline preorder) and transitive descendants.
     const nodeById = new Map(nodes.map((n) => [n.id, n]));
@@ -3370,146 +4526,14 @@ export async function checkOutlineConsistency(input: {
       excludedAncestorsById.set(exNode.id, ancestors);
     }
 
-    const profilesResult = alternateContentProfiles(docXml, stylesXml);
-    if (profilesResult.kind === "error") {
-      issues.push({
-        kind: "corrupt_draft",
-        draft: volumeName,
-        title: volumeName,
-        reason: `分册「${volumeName}」无法完成大纲一致性核验：${profilesResult.reason}`,
-        suggestion:
-          "请清理或扁平化分册中复杂的 mc:AlternateContent 兼容分支后重新检查。",
-      });
-      continue;
-    }
-    const profiles = profilesResult.profiles;
-    const seenVolumeIssueKeys = new Set<string>();
-    const pushVolumeIssue = (issue: OutlineConsistencyIssue): void => {
-      const key = `${issue.kind}|${issue.draft ?? ""}|${issue.nodeId ?? ""}|${issue.source ?? ""}|${issue.ref ?? ""}`;
-      if (seenVolumeIssueKeys.has(key)) return;
-      seenVolumeIssueKeys.add(key);
-      issues.push(issue);
-    };
-
-    const docVisibleTokens = visibleTextPositions(docXml);
-    const visibilityByProjectedStyles = new Map<string, StyleVisibilityResult>();
     for (const profile of profiles) {
-      let visibilityResult = visibilityByProjectedStyles.get(profile.projectedStylesXml);
-      if (!visibilityResult) {
-        visibilityResult = parseStyleVisibility(profile.projectedStylesXml);
-        visibilityByProjectedStyles.set(profile.projectedStylesXml, visibilityResult);
-      }
-      if (visibilityResult.kind === "error") {
-        pushVolumeIssue({
-          kind: "corrupt_draft",
-          draft: volumeName,
-          title: volumeName,
-          reason: `分册「${volumeName}」样式表损坏或存在继承循环，无法可靠核验大纲与证据可见性：${visibilityResult.reason}`,
-          suggestion: "请修复分册样式定义后重新检查。",
-        });
-        continue;
-      }
-      const styleVisibility = visibilityResult.visibility;
-      const excludedSpans = profile.excludedSpans;
-      const activeTextFragments: ActiveTextFragment[] = [];
-      const projectionErrors: string[] = [];
-      const paragraphInfos = visibleBodyNonTocParagraphInfos(
-        docXml,
-        styleVisibility,
+      const {
         excludedSpans,
-        activeTextFragments,
-        projectionErrors,
-      );
-      if (projectionErrors.length > 0) {
-        pushVolumeIssue({
-          kind: "corrupt_draft",
-          draft: volumeName,
-          title: volumeName,
-          reason: `分册「${volumeName}」无法可靠投影大纲章节结构：${projectionErrors[0]}`,
-          suggestion: "请先接受或清理文档中的段落标记修订后再重新检查。",
-        });
-        continue;
-      }
-      const activeFragmentByStart = new Map<number, ActiveTextFragment>();
-      for (const frag of activeTextFragments) {
-        activeFragmentByStart.set(frag.start, frag);
-      }
-      const sourceTextSatisfiedInRange = (
-        range: SealRange,
-        src: FactSource,
-        inSection?: (pos: number) => boolean,
-      ): boolean => {
-        const expected = displayedFactValue(src).replace(/\r\n/g, "\n");
-        if (!expected.trim()) return false;
-        if (src.rangeSpan) {
-          const { start: relStart, end: relEnd } = src.rangeSpan;
-          if (
-            relStart < 0 ||
-            relEnd <= relStart ||
-            range.start + relEnd > range.end
-          ) {
-            return false;
-          }
-          const absStart = range.start + relStart;
-          const absEnd = range.start + relEnd;
-          let collected = "";
-          for (const tok of docVisibleTokens) {
-            if (tok.end <= absStart) continue;
-            if (tok.start >= absEnd) break;
-            if (
-              tok.element.start < range.startXml ||
-              tok.element.end > range.endXml
-            ) {
-              return false;
-            }
-            if (inSection && !inSection(tok.element.start)) return false;
-            if (!activeFragmentByStart.has(tok.element.start)) return false;
-            const sliceStart = Math.max(0, absStart - tok.start);
-            const sliceEnd = Math.min(tok.text.length, absEnd - tok.start);
-            collected += tok.text.slice(sliceStart, sliceEnd);
-          }
-          return collected.replace(/\r\n/g, "\n") === expected;
-        }
-        // Legacy / unspanned bookmark: must stay wholly within the target section
-        // (cannot claim an aggregate cross-section bookmark without an exact sub-span).
-        if (
-          inSection &&
-          (!inSection(range.startXml) ||
-            !inSection(Math.max(range.startXml, range.endXml - 1)))
-        ) {
-          return false;
-        }
-        let visibleText = "";
-        for (const frag of activeTextFragments) {
-          if (frag.start < range.startXml || frag.end > range.endXml) continue;
-          if (inSection && !inSection(frag.start)) continue;
-          visibleText += frag.text;
-        }
-        return visibleText.replace(/\r\n/g, "\n").includes(expected);
-      };
-      const activeMediaItems = activeDocumentMediaItems(
-        parts,
-        styleVisibility,
-        excludedSpans,
-      );
-      const activeVolumeFills = ledger.fills.filter((fill) => {
-        if (
-          !fill ||
-          typeof fill !== "object" ||
-          fill.draft !== volumeName ||
-          fill.status === "removed"
-        ) {
-          return false;
-        }
-        const range = activeRangeByName.get(
-          fill.sealKind === "pending" ? `_Seal_P_${fill.id}` : `_Seal_F_${fill.id}`,
-        );
-        return (
-          range !== undefined &&
-          !isOffsetExcluded(range.startXml, excludedSpans) &&
-          !isOffsetExcluded(range.endXml, excludedSpans)
-        );
-      });
+        paragraphInfos,
+        activeMediaItems,
+        activeVolumeFills,
+        sourceTextSatisfiedInRange,
+      } = profile;
 
     // Top-down parent-scoped tree-consistent anchor assignment:
     // 1) Each sibling group matches strictly inside its nearest matched ancestor's XML span
@@ -4379,41 +5403,16 @@ export async function checkOutlineConsistency(input: {
       for (const binding of node.evidence ?? []) {
         if (binding.source === "kb") {
           const isKbMaterial = input.kbMaterialIds?.has(binding.ref) === true;
-          let requireMedia = input.kbRecordHasFiles?.get(binding.ref) === true;
-          let expectedKbHashes: readonly string[] | undefined;
-          let kbMediaError: string | undefined;
-          let kbMediaIsNoImages = false;
-          if (input.kbRecordMediaStates) {
-            const mediaState = input.kbRecordMediaStates.get(binding.ref);
-            if (!mediaState) {
-              kbMediaError = "缺少可核验的知识库记录元数据";
-            } else if (mediaState.kind === "error") {
-              kbMediaError = mediaState.reason;
-            } else if (mediaState.kind === "ok") {
-              requireMedia = true;
-              if (mediaState.hashes.length === 0) {
-                kbMediaError = "知识库记录图片哈希为空";
-              } else {
-                expectedKbHashes = mediaState.hashes;
-              }
-            } else if (mediaState.kind === "no_images") {
-              kbMediaIsNoImages = true;
-              if (requireMedia && node.kind === "attachment") {
-                kbMediaError = "知识库记录未包含可核验的图片附件";
-              } else {
-                requireMedia = false;
-              }
-            }
-          } else if (input.kbRecordImageHashes?.has(binding.ref)) {
-            const provided = input.kbRecordImageHashes.get(binding.ref)!;
-            requireMedia = true;
-            if (provided.length === 0) {
-              kbMediaError = "知识库记录图片哈希为空";
-            } else {
-              expectedKbHashes = provided;
-            }
-          }
-          if (kbMediaError) {
+          const kbPolicy = input.kbPolicies?.get(binding.ref);
+          const kbDigest = input.kbEntryDigests?.get(binding.ref);
+          const mediaExp = resolveKbMediaExpectation({
+            kbId: binding.ref,
+            kbRecordHasFiles: input.kbRecordHasFiles,
+            kbRecordMediaStates: input.kbRecordMediaStates,
+            kbRecordImageHashes: input.kbRecordImageHashes,
+            isAttachmentNode: node.kind === "attachment",
+          });
+          if (mediaExp.kbMediaError) {
             pushVolumeIssue({
               kind: "missing_evidence",
               draft: volumeName,
@@ -4421,9 +5420,36 @@ export async function checkOutlineConsistency(input: {
               title: node.title,
               source: "kb",
               ref: binding.ref,
-              reason: `章节「${node.title}」绑定的知识库证照「${binding.label ?? binding.ref}」无法核验原图：${kbMediaError}`,
+              reason: `章节「${node.title}」绑定的知识库证照「${binding.label ?? binding.ref}」无法核验原图：${mediaExp.kbMediaError}`,
               suggestion: `请检查知识库记录 ${binding.ref} 的附件图片完整性并重新挂载。`,
             });
+            continue;
+          }
+          const { requireMedia, expectedKbHashes, kbMediaIsNoImages } = mediaExp;
+          if (isKbMaterial && kbPolicy?.reuseMode === "verbatim") {
+            const verbatimResult = verifyVerbatimCopyReceipt(
+              ledger.kbCopies ?? [],
+              volumeName,
+              binding.ref,
+              kbDigest,
+              activeCopyRangeByName,
+              profile,
+              expectedKbHashes,
+              inNodeSection,
+            );
+            if (!verbatimResult.ok) {
+              emittedVerbatimKeys.add(`${volumeName}|${binding.ref}`);
+              pushVolumeIssue({
+                kind: "verbatim_mismatch",
+                draft: volumeName,
+                nodeId: node.id,
+                title: node.title,
+                source: "kb",
+                ref: binding.ref,
+                reason: `章节「${node.title}」绑定的「原文照搬」素材「${binding.label ?? binding.ref}」未通过原文核验：${verbatimResult.reason}`,
+                suggestion: `请在章节「${node.title}」使用 copy_from_kb(kbId="${binding.ref}") 原文复制该素材，仅填写其中的空白或括号占位符。`,
+              });
+            }
             continue;
           }
           const isProseOnlyKbMaterial =
@@ -4433,9 +5459,54 @@ export async function checkOutlineConsistency(input: {
               ? kbMediaIsNoImages
               : input.kbRecordHasFiles?.get(binding.ref) !== true);
           if (isProseOnlyKbMaterial) {
-            // Text-only prose reference KB materials (kind="material" with zero images)
-            // have no {{record:...}} structured fact citation syntax; their readability is
-            // verified above and section presence is enforced by missing_section.
+            if (kbPolicy?.inclusion === "always") {
+              const hasReceiptInSection = (ledger.kbCopies ?? []).some((receipt) => {
+                if (
+                  !receipt ||
+                  typeof receipt !== "object" ||
+                  receipt.draft !== volumeName ||
+                  receipt.kbId !== binding.ref ||
+                  receipt.status === "removed" ||
+                  (kbDigest !== undefined && receipt.sourceDigest !== kbDigest)
+                ) {
+                  return false;
+                }
+                const copyRange = activeCopyRangeByName.get(`_Seal_C_${receipt.id}`);
+                return (
+                  isCopyRangeActiveInProfile(copyRange, excludedSpans, inNodeSection) &&
+                  copyRangeHasContentInProfile(
+                    copyRange,
+                    profile,
+                    (pos) =>
+                      inNodeSection(pos) &&
+                      (!sectionSpan || pos > sectionSpan.start) &&
+                      !claimedNodeIdByStart.has(pos),
+                  )
+                );
+              });
+              const hasBodyContentInSection =
+                sectionSpan !== undefined &&
+                (paragraphInfos.some(
+                  (para) =>
+                    para.start > sectionSpan.start &&
+                    para.start < sectionSpan.end &&
+                    !claimedNodeIdByStart.has(para.start) &&
+                    para.text.trim().length > 0,
+                ) ||
+                  activeMediaItems.some((item) => inNodeSection(item.start)));
+              if (!hasReceiptInSection && !hasBodyContentInSection) {
+                pushVolumeIssue({
+                  kind: "missing_evidence",
+                  draft: volumeName,
+                  nodeId: node.id,
+                  title: node.title,
+                  source: "kb",
+                  ref: binding.ref,
+                  reason: `章节「${node.title}」绑定的「必须放入」写作素材「${binding.label ?? binding.ref}」尚未写入正文内容`,
+                  suggestion: `请在章节「${node.title}」写入该写作素材的正文内容或使用 copy_from_kb 复制。`,
+                });
+              }
+            }
             continue;
           }
           const matchingFills = activeVolumeFills.filter((fill) =>
@@ -4446,33 +5517,6 @@ export async function checkOutlineConsistency(input: {
                 (!requireMedia || src.media === true),
             ),
           );
-          const collectKbMediaHashes = (
-            fills: readonly (typeof activeVolumeFills)[number][],
-          ): { volume: string[]; section: string[] } => {
-            const volumeByIdx = new Map<number, string>();
-            const sectionByIdx = new Map<number, string>();
-            for (const fill of fills) {
-              const bookmarkName =
-                fill.sealKind === "pending"
-                  ? `_Seal_P_${fill.id}`
-                  : `_Seal_F_${fill.id}`;
-              const range = activeRangeByName.get(bookmarkName);
-              if (!range) continue;
-              for (let idx = 0; idx < activeMediaItems.length; idx++) {
-                const item = activeMediaItems[idx];
-                if (item.start >= range.startXml && item.end <= range.endXml) {
-                  volumeByIdx.set(idx, item.hash);
-                  if (inNodeSection(item.start)) {
-                    sectionByIdx.set(idx, item.hash);
-                  }
-                }
-              }
-            }
-            return {
-              volume: [...volumeByIdx.values()],
-              section: [...sectionByIdx.values()],
-            };
-          };
 
           if (!requireMedia) {
             const isMatchingKbTextSource = (src: FactSource): boolean =>
@@ -4525,7 +5569,12 @@ export async function checkOutlineConsistency(input: {
           }
 
           const { volume: volumeKbHashes, section: sectionKbHashes } =
-            collectKbMediaHashes(matchingFills);
+            collectKbMediaHashesForFills(
+              matchingFills,
+              activeRangeByName,
+              activeMediaItems,
+              inNodeSection,
+            );
           if (expectedKbHashes !== undefined) {
             const missingInSection = countMissingExpectedHashes(
               expectedKbHashes,
@@ -4698,6 +5747,20 @@ export async function checkOutlineConsistency(input: {
     }
     }
   }
+
+  await collectVerbatimReceiptIssues({
+    receipts,
+    drafts,
+    ledger,
+    loadedVolumes: loadedVolumeByName,
+    emittedVerbatimKeys,
+    kbPolicies: input.kbPolicies,
+    kbEntryDigests: input.kbEntryDigests,
+    kbRecordHasFiles: input.kbRecordHasFiles,
+    kbRecordMediaStates: input.kbRecordMediaStates,
+    kbRecordImageHashes: input.kbRecordImageHashes,
+    issues,
+  });
 
   return issues;
 }

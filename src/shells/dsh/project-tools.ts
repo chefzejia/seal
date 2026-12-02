@@ -297,7 +297,7 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             items: { type: "json" },
             required: true,
             description:
-              "编辑操作数组：replace(at, find|blank, value)、set_cell(at, value)、check(at, option, checked)、mark_pending(at, find|blank, pending)、insert_rows(at, mode: after|replace, rows)、insert(at, position: before|after, markdown，图片可用 kb:<recordId>/<relPath>)、insert_image(at, image，可用项目内路径或 kb:<recordId>/<relPath>，可选 replaceText 精确清除格内或段内占位提示文字后再插图、alignment: left|center|right)、insert_toc(at, position: before|after, maxLevel?)、delete(at, allowDeleteSectionBreak?)、dismiss_hint(at, blank, reason)、dismiss_hints({ targets: [{ at, blanks? }], reason } | { from, to, reason })；可选 pending({ category, note }) 与 thirdPartyHolder。",
+              "编辑操作数组：replace(at, find|blank, value)、set_cell(at, value)、check(at, option, checked)、mark_pending(at, find|blank, pending)、insert_rows(at, mode: after|replace, rows)、insert(at, position: before|after, markdown，图片可用 kb:<recordId>/<relPath>)、copy_from_kb(at, position: before|after, kbId，原文复制知识库写作素材及其内嵌图片供按原样保留或局部填空标黄)、insert_image(at, image，可用项目内路径或 kb:<recordId>/<relPath>，可选 replaceText 精确清除格内或段内占位提示文字后再插图、alignment: left|center|right)、insert_toc(at, position: before|after, maxLevel?)、delete(at, allowDeleteSectionBreak?)、dismiss_hint(at, blank, reason)、dismiss_hints({ targets: [{ at, blanks? }], reason } | { from, to, reason })；可选 pending({ category, note }) 与 thirdPartyHolder。",
           },
         },
         output,
@@ -689,6 +689,16 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             enum: ["valid", "expiring_soon", "expired", "unknown"],
             description: "按效期筛选（需项目截标日或 referenceDate）。",
           },
+          inclusion: {
+            type: "string",
+            enum: ["always", "on_demand"],
+            description: "按引用策略筛选（always 表示用户标记为必须放入，on_demand 为按需选用）。",
+          },
+          reuseMode: {
+            type: "string",
+            enum: ["verbatim", "adapt"],
+            description: "按复用方式筛选（verbatim 表示原文照搬仅填空/标黄，adapt 表示可按标书改写）。",
+          },
           limit: {
             type: "integer",
             description: "返回条数上限（默认 20）。",
@@ -709,6 +719,8 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             type?: string;
             tags?: string[];
             validity?: string;
+            inclusion?: string;
+            reuseMode?: string;
             limit?: number;
             batchId?: string;
             after?: string;
@@ -724,6 +736,10 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             values.push("--tags", JSON.stringify(args.tags));
           if (args.validity !== undefined)
             values.push("--validity", args.validity);
+          if (args.inclusion !== undefined)
+            values.push("--inclusion", args.inclusion);
+          if (args.reuseMode !== undefined)
+            values.push("--reuse-mode", args.reuseMode);
           if (args.limit !== undefined)
             values.push("--limit", String(args.limit));
           return { json: JSON.stringify(await runKnowledgeBase(host, values)) };

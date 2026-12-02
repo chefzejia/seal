@@ -51,7 +51,7 @@ import {
 import { parseDocumentBody, xmlElements } from "../../core/docx/xml.js";
 import { validatePackageImages } from "../../core/docx/package-images.js";
 import { auditImageLayout } from "../../core/docx/layout.js";
-import { sealRanges } from "../../core/docx/seal-ranges.js";
+import { sealCopyRanges, sealRanges } from "../../core/docx/seal-ranges.js";
 import { resolveAddress } from "../../core/docx/addresses.js";
 import { editableText } from "../../core/docx/visible-surgery.js";
 import { sha256Hex } from "../../core/docx/zip.js";
@@ -1029,7 +1029,7 @@ export class WorkbenchHost {
           C09: snapshot.identity
             ? checkIdentity(blocks, snapshot.identity)
             : [],
-          C10: sealRanges(xml).filter((range) =>
+          C10: [...sealRanges(xml), ...sealCopyRanges(xml)].filter((range) =>
             range.name.startsWith("_Seal_"),
           ),
           C11: blocks.flatMap((block) => invalidDates(block.text)),
@@ -1845,6 +1845,7 @@ export class WorkbenchHost {
           root,
           vaultId: snapshot.project.vaultId,
           deadline: snapshot.project.deadline,
+          mandatoryKbDigest: snapshot.mandatoryKbDigest,
         },
         snapshot.secret,
         confirmedAt,
@@ -2013,7 +2014,17 @@ export class WorkbenchHost {
           current = await kb.get(vaultId, data.kind, data.id);
         if (sha256Hex(JSON.stringify(current)) !== input.revision)
           throw new Error("版本冲突：资料已变化，请重新核对后保存");
-        return kb.save(vaultId, data);
+        const sanitizedFields: Record<string, unknown> = {};
+        for (const [fieldKey, fieldValue] of Object.entries(data.fields ?? {})) {
+          if (fieldKey === "inclusion" || fieldKey === "reuseMode" || fieldKey === "applyWhen") {
+            if (JSON.stringify(fieldValue) !== JSON.stringify(current.fields[fieldKey])) {
+              throw new Error("知识库策略字段只能通过策略设置操作修改");
+            }
+            continue;
+          }
+          sanitizedFields[fieldKey] = fieldValue;
+        }
+        return kb.save(vaultId, { ...data, fields: sanitizedFields }, "human");
       });
     if (action === "delete_batch") {
       const batchId = required(input.batchId, "批次");

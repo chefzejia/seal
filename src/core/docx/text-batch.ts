@@ -5,7 +5,7 @@ import { isEmptyViewCell, viewBlankHints } from './document-view.js';
 import { markdownBlocks } from './markdown.js';
 import { xmlAttributes } from './outline.js';
 import { assertXmlCharacters, elementChildren, escapeXml, extractFirstParagraphPr, extractFirstRunPr, injectHighlightYellow, isMergedContinuation, parseDocumentBody, parseRowCells, parseTableRows, sanitizeInsertedBodyParagraphPr, setRunHighlight, xmlElements, type TopLevelBlock } from './xml.js';
-import { rangeRelation, sealRanges, type SealRange } from './seal-ranges.js';
+import { rangeRelation, sealCopyRanges, sealRanges, type SealRange } from './seal-ranges.js';
 import { captionedCellImage, imageParagraph, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
 import { layoutBox } from './layout.js';
 import { applyInsertToc, findAdjacentTocField, validateInsertTocEdit, type InsertTocEdit, type TocHeading } from './toc.js';
@@ -700,6 +700,7 @@ export function applyTextBatchWithMeta(
     output = markers.reverse().reduce((result, marker) => result.slice(0, marker.start) + result.slice(marker.end), output);
   }
   const active = sealRanges(output);
+  sealCopyRanges(output);
   if (options.pendingFacts?.size) {
     const adopting = active.filter(scope => options.pendingFacts!.has(scope.name));
     if (adopting.length !== options.pendingFacts.size || adopting.some(scope => !scope.name.startsWith('_Seal_F_'))) throw new Error('待转为待定的事实范围不存在');
@@ -711,6 +712,7 @@ export function applyTextBatchWithMeta(
       if (name && options.pendingFacts.has(name)) output = output.slice(0, marker.start) + tag.replace(name, name.replace('_Seal_F_', '_Seal_P_')) + output.slice(marker.openEnd);
     }
     sealRanges(output);
+    sealCopyRanges(output);
   }
 
   const tocEffects: AppliedTocEffect[] = [];

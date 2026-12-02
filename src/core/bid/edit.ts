@@ -13,7 +13,7 @@ import { editTextDocument, editTextDocumentWithMeta, pendingImageLabel, type Doc
 import { cellStyleSource, resolveCheckTarget, resolveTextTarget, type AppliedTocEffect, type TextBatchEdit } from '../docx/text-batch.js';
 import { validateInsertTocEdit } from '../docx/toc.js';
 import { editableText, firstVisibleRunProperties, visibleOffsetBefore, visibleRunProperties } from '../docx/visible-surgery.js';
-import { rangeRelation, sealRanges } from '../docx/seal-ranges.js';
+import { rangeRelation, sealCopyRanges, sealRanges } from '../docx/seal-ranges.js';
 import { sha256Hex } from '../docx/zip.js';
 import { displayedFactValue, type FactResolution, type FactSource } from './facts.js';
 
@@ -21,8 +21,23 @@ async function documentXml(bytes: Uint8Array): Promise<string> {
   return new TextDecoder('utf-8', { fatal: true }).decode((await validatePackageStructure(bytes)).get('word/document.xml')!);
 }
 
+export interface ResolvedKbCopy {
+  kbId: string;
+  kbKind: 'material';
+  sourceDigest: string;
+  mode: 'markdown';
+  markdown: string;
+  images: Uint8Array[];
+  mediaSources: FactSource[];
+  mediaHashes: string[];
+}
+
 type PublicTextEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'mark_fact' }>;
-type WordAgentEdit = (PublicTextEdit | { op: 'insert_image'; at: string; image: string; replaceText?: string; alignment?: ImageAlignment }) & { pending?: { category: PendingCategory; note: string }; thirdPartyHolder?: string };
+type WordAgentEdit = (
+  | PublicTextEdit
+  | { op: 'insert_image'; at: string; image: string; replaceText?: string; alignment?: ImageAlignment }
+  | { op: 'copy_from_kb'; at: string; position: 'before' | 'after'; kbId: string }
+) & { pending?: { category: PendingCategory; note: string }; thirdPartyHolder?: string };
 export type DismissHintsEdit =
   | { op: 'dismiss_hints'; targets: Array<{ at: string; blanks?: number[] }>; reason: string }
   | { op: 'dismiss_hints'; from: string; to: string; reason: string };
@@ -43,12 +58,12 @@ function addressAfterEdits(address: string, edits: readonly WordAgentEdit[], xml
     if (!match) return part;
     let adjustment = 0;
     for (const edit of edits) {
-      if (edit.op === 'insert' || edit.op === 'insert_image') {
+      if (edit.op === 'insert' || edit.op === 'copy_from_kb' || edit.op === 'insert_image') {
         const editParts = edit.at.split('/');
         if (editParts.length !== depth + 1 || !editParts.slice(0, depth).every((value, index) => value === parts[index])) continue;
         const anchor = resolveAddress(xml, edit.at), target = resolveAddress(xml, parts.slice(0, depth + 1).join('/'));
         if (anchor.kind === 'cell') continue;
-        if (!(anchor.start < target.start || anchor.start === target.start && edit.op === 'insert' && edit.position === 'before')) continue;
+        if (!(anchor.start < target.start || anchor.start === target.start && (edit.op === 'insert' || edit.op === 'copy_from_kb') && edit.position === 'before')) continue;
         const blocks = insertionBlocks.get(edit) ?? [];
         adjustment += blocks.filter(block => match[1] === 'p' ? block.kind === 'paragraph' : block.kind === 'table').length;
       } else if (edit.op === 'delete' || edit.op === 'insert_rows') {
@@ -493,9 +508,10 @@ function isIntervalCovered(length: number, intervals: ReadonlyArray<readonly [nu
   return covered >= length;
 }
 
-export async function editBidDraft(input: { name: string; old: Uint8Array; base?: Uint8Array; host?: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'>; ledger: BidLedger; operations: AgentEdit[]; images: Map<AgentEdit, Uint8Array>; markdownImages: Map<AgentEdit, Uint8Array[]>; facts?: ReadonlyMap<AgentEdit, FactResolution> }): Promise<{ output: Uint8Array; ledger: BidLedger; pending: PendingRecord[]; operations: number; results: Array<{ op: string; status: 'applied'; views: Array<{ address: string; kind: string; text: string }> }> }> {
+export async function editBidDraft(input: { name: string; old: Uint8Array; base?: Uint8Array; host?: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'>; ledger: BidLedger; operations: AgentEdit[]; images: Map<AgentEdit, Uint8Array>; markdownImages: Map<AgentEdit, Uint8Array[]>; kbCopies?: ReadonlyMap<AgentEdit, ResolvedKbCopy>; facts?: ReadonlyMap<AgentEdit, FactResolution> }): Promise<{ output: Uint8Array; ledger: BidLedger; pending: PendingRecord[]; operations: number; results: Array<{ op: string; status: 'applied'; views: Array<{ address: string; kind: string; text: string }> }> }> {
   const { name, old } = input, ledger = structuredClone(input.ledger), xml = await documentXml(old);
-  const ranges = sealRanges(xml), initialPending = new Map(ledger.pending.filter(item => item.draft === name && item.status !== 'removed').map(item => [`_Seal_P_${item.id}`, item]));
+  const ranges = sealRanges(xml), copyRanges = sealCopyRanges(xml), initialPending = new Map(ledger.pending.filter(item => item.draft === name && item.status !== 'removed').map(item => [`_Seal_P_${item.id}`, item]));
+  const copyIds = new Map<WordAgentEdit, string>();
   const initialFillState = new Map(
     ledger.fills
       .filter(item => item.draft === name && item.status !== 'removed')
@@ -830,8 +846,8 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     }
   }
   for (const operation of operations) {
-    if (!operation || typeof operation !== 'object' || !['replace', 'set_cell', 'check', 'mark_pending', 'delete', 'insert_rows', 'insert', 'insert_image', 'insert_toc'].includes(operation.op) || typeof operation.at !== 'string') throw new Error('编辑操作无效或尚不支持');
-    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown'], insert_image: ['image', 'replaceText', 'alignment'], insert_toc: ['position', 'maxLevel'] };
+    if (!operation || typeof operation !== 'object' || !['replace', 'set_cell', 'check', 'mark_pending', 'delete', 'insert_rows', 'insert', 'copy_from_kb', 'insert_image', 'insert_toc'].includes(operation.op) || typeof operation.at !== 'string') throw new Error('编辑操作无效或尚不支持');
+    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown'], copy_from_kb: ['position', 'kbId'], insert_image: ['image', 'replaceText', 'alignment'], insert_toc: ['position', 'maxLevel'] };
     if (Object.keys(operation).some(key => !['op', 'at', 'pending', 'thirdPartyHolder', ...fields[operation.op]].includes(key))) throw new Error('编辑操作包含不支持的参数');
     if (operation.op === 'insert_toc') {
       const validatedToc = validateInsertTocEdit(xml, operation);
@@ -843,15 +859,20 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       pushPrepared(operation, { op: 'insert_toc', ...validatedToc });
       continue;
     }
-    if ((operation.op === 'replace' || operation.op === 'set_cell') && typeof operation.value !== 'string' || operation.op === 'check' && (typeof operation.option !== 'string' || typeof operation.checked !== 'boolean') || operation.op === 'mark_pending' && !operation.pending || operation.op === 'insert_rows' && (!['after', 'replace'].includes(operation.mode) || !Array.isArray(operation.rows)) || operation.op === 'insert' && (!['after', 'before'].includes(operation.position) || typeof operation.markdown !== 'string')) throw new Error('编辑操作参数无效');
+    if ((operation.op === 'replace' || operation.op === 'set_cell') && typeof operation.value !== 'string' || operation.op === 'check' && (typeof operation.option !== 'string' || typeof operation.checked !== 'boolean') || operation.op === 'mark_pending' && !operation.pending || operation.op === 'insert_rows' && (!['after', 'replace'].includes(operation.mode) || !Array.isArray(operation.rows)) || operation.op === 'insert' && (!['after', 'before'].includes(operation.position) || typeof operation.markdown !== 'string') || operation.op === 'copy_from_kb' && (!['after', 'before'].includes(operation.position) || typeof operation.kbId !== 'string' || !operation.kbId.trim())) throw new Error('编辑操作参数无效');
+    if (operation.op === 'copy_from_kb' && operation.thirdPartyHolder !== undefined) throw new Error('copy_from_kb 不支持 thirdPartyHolder（写作素材无持证主体）');
     if (operation.pending && (!['报价', '工期交期', '质保', '偏离', '承诺', '待核对', '其他'].includes(operation.pending.category) || typeof operation.pending.note !== 'string' || Object.keys(operation.pending).some(key => !['category', 'note'].includes(key)))) throw new Error('待定类别或说明无效');
     const element = resolveAddress(xml, operation.at);
     if (operation.thirdPartyHolder !== undefined && (typeof operation.thirdPartyHolder !== 'string' || !operation.thirdPartyHolder.trim())) throw new Error('thirdPartyHolder 必须是非空持证方名称');
     const fact = input.facts?.get(operation);
+    const resolvedCopy = operation.op === 'copy_from_kb' ? input.kbCopies?.get(operation) : undefined;
+    if (operation.op === 'copy_from_kb' && !resolvedCopy) throw new Error('缺少知识库素材复制数据');
     const textFact: FactResolution | undefined = fact && fact.sources.some(source => !source.media)
       ? { ...fact, sources: fact.sources.filter(source => !source.media), verified: fact.sources.filter(source => !source.media).every(source => source.verified) }
       : undefined;
-    const mediaFact = fact?.sources.some(source => source.media) ?? false;
+    const mediaFact = operation.op === 'copy_from_kb'
+      ? (resolvedCopy?.mediaSources.length ?? 0) > 0
+      : (fact?.sources.some(source => source.media) ?? false);
     const hasFact = !!textFact?.sources.length;
     const verifiedReference = hasFact && textFact.verified;
     const unverifiedFact = hasFact && !verifiedReference;
@@ -868,7 +889,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       if (mediaFact && fact?.sources.some(source => source.media && !source.verified)) {
         reasons.push({ category: '待核对', note: '图片证据未核实或效期、主体未知', source: 'unverified' });
       }
-    } else if (operation.op === 'insert') {
+    } else if (operation.op === 'insert' || operation.op === 'copy_from_kb') {
       const position = operation.position === 'before' ? element.start : element.end;
       const insidePending = ranges.some(item => item.startXml < position && position < item.endXml && initialPending.has(item.name));
       if (operation.pending || insidePending) {
@@ -946,10 +967,16 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       });
       continue;
     }
-    if (operation.op === 'insert') {
+    if (operation.op === 'insert' || operation.op === 'copy_from_kb') {
       const position = operation.position === 'before' ? element.start : element.end;
       const range = ranges.find(item => item.startXml < position && position < item.endXml);
       if (range && mediaFact) throw new Error('证据不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
+      if (operation.op === 'copy_from_kb') {
+        if (range) throw new Error('copy_from_kb 不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
+        if (copyRanges.some(item => item.startXml <= position && position <= item.endXml)) {
+          throw new Error('copy_from_kb 不能插入已有知识库复制范围内部；请插到该复制范围的首段之前或末段之后');
+        }
+      }
       const item = range && initialPending.get(range.name);
       if (item && range) {
         insertedInto.set(operation, { item, offset: visibleOffsetBefore(xml, position) - range.start });
@@ -975,8 +1002,12 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           );
         }
       } else if (reasons.length) inserted.set(operation, reasons);
-      const mediaSources = fact?.sources.filter(source => source.media) ?? [];
-      const parsed = markdownImageTokens(operation.markdown);
+      const effectiveMarkdown = operation.op === 'copy_from_kb' ? resolvedCopy!.markdown : operation.markdown;
+      const effectiveImages = operation.op === 'copy_from_kb' ? resolvedCopy!.images : (input.markdownImages.get(operation) ?? []);
+      const mediaSources = operation.op === 'copy_from_kb'
+        ? resolvedCopy!.mediaSources
+        : (fact?.sources.filter(source => source.media) ?? []);
+      const parsed = markdownImageTokens(effectiveMarkdown);
       const imageCaptions: Array<string | undefined> = [];
       const imageSeals = parsed.images.map((_, imageIndex) => {
         const source = mediaSources.find(item => item.imageIndex === imageIndex);
@@ -996,11 +1027,17 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       });
       const width = layoutBox(xml, position, { stylesXml: new TextDecoder().decode((await validatePackageStructure(input.old)).get('word/styles.xml') ?? new Uint8Array()) }).width / 635;
       const pictureBlocks = new Map(parsed.images.flatMap((image, index) => [[image.placeholder, { paragraph: '<w:p/>', width, atomic: !!imageCaptions[index] || !!imageSeals[index]?.name.startsWith('_Seal_P_') || reasons.length > 0 }] as const]));
-      let content = layoutCaptionedImages(markdownBlocks(operation.markdown, { tokens: parsed.tokens, widthTwips: width }).xml, pictureBlocks, operation.at.includes('/c:'));
+      let content = layoutCaptionedImages(markdownBlocks(effectiveMarkdown, { tokens: parsed.tokens, widthTwips: width }).xml, pictureBlocks, operation.at.includes('/c:'));
       if (operation.position === 'after' && isCellEdgeBlock(xml, operation.at, 'last')) content = terminateCellBlocks(content);
       if (operation.position === 'before' && isCellEdgeBlock(xml, operation.at, 'first')) content = startCellBlocks(content);
+      let copySeal: { name: string; id: number } | undefined;
+      if (operation.op === 'copy_from_kb') {
+        const copyId = sha256Hex(JSON.stringify([name, sha256Hex(old), input.operations.indexOf(operation), 'copy', ledger.kbCopies?.length ?? 0, copyIds.size])).slice(0, 24);
+        copyIds.set(operation, copyId);
+        copySeal = { name: `_Seal_C_${copyId}`, id: nextBookmark++ };
+      }
       insertionBlocks.set(operation, parseDocumentBody(`<w:document><w:body>${content}</w:body></w:document>`).blocks);
-      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: operation.markdown, yellow: false, pendingImages: reasons.length > 0, images: input.markdownImages.get(operation) ?? [], imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals }); continue;
+      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: effectiveMarkdown, yellow: false, pendingImages: reasons.length > 0, images: effectiveImages, imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals, ...(copySeal ? { copySeal } : {}) }); continue;
     }
     if (operation.op === 'insert_rows') {
       if (reasons.length) inserted.set(operation, reasons);
@@ -1234,7 +1271,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     for (const part of parts.slice(0, -1)) { prefix = prefix ? `${prefix}/${part}` : part; const node = nodes.find(item => item.address === prefix); if (!node) throw new Error('无法确定插入内容的父级地址'); nodes = node.children; }
     return nodes;
   };
-  const insertedNodes = (operation: Extract<WordAgentEdit, { op: 'insert' | 'insert_image' }>) => {
+  const insertedNodes = (operation: Extract<WordAgentEdit, { op: 'insert' | 'copy_from_kb' | 'insert_image' }>) => {
     const prepIdx = preparedIndexByOp.get(operation);
     if (prepIdx !== undefined && nonTocInsertedAddresses.has(prepIdx)) {
       const addrs = nonTocInsertedAddresses.get(prepIdx)!;
@@ -1246,7 +1283,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     const anchor = mappedAddress(operation.at), nodes = siblings(anchor), index = nodes.findIndex(node => node.address === anchor);
     if (index < 0) throw new Error('无法确定插入内容的新地址');
     const count = insertionBlocks.get(operation)!.filter(block => block.kind === 'paragraph' || block.kind === 'table').length;
-    const start = operation.op === 'insert' && operation.position === 'before' ? index - count : index + 1, result = nodes.slice(start, start + count);
+    const start = (operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.position === 'before' ? index - count : index + 1, result = nodes.slice(start, start + count);
     if (result.length !== count) throw new Error('无法确定全部插入内容的新地址');
     return result;
   };
@@ -1283,10 +1320,48 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     } else if (operation.op === 'insert_rows') {
       const table = operation.at.replace(/\/r:\d+$/, ''), mapped = mappedAddress(table), row = Number(/\/r:(\d+)$/.exec(mappedAddress(operation.at))?.[1]);
       addresses = operation.rows.map((_, index) => `${mapped}/r:${row + index + (operation.mode === 'after' ? 1 : 0)}`);
-    } else if (operation.op === 'insert' || operation.op === 'insert_image' && resolveAddress(xml, operation.at).kind !== 'cell') addresses = insertedNodes(operation).map(node => node.address);
+    } else if (operation.op === 'insert' || operation.op === 'copy_from_kb' || operation.op === 'insert_image' && resolveAddress(xml, operation.at).kind !== 'cell') addresses = insertedNodes(operation).map(node => node.address);
     else if (operation.op !== 'delete') addresses = [mappedAddress(operation.at)];
     return { op: operation.op, status: 'applied' as const, views: addresses.map(address => { const node = resolveAddress(outputXml, address); return { address, kind: node.kind, text: editableText(node.xml) }; }) };
   });
+  const findBodyNode = (nodes: ReturnType<typeof bodyViewNodes>, address: string): ReturnType<typeof bodyViewNodes>[number] | undefined => {
+    for (const node of nodes) { if (node.address === address) return node; const child = findBodyNode(node.children, address); if (child) return child; }
+    return undefined;
+  };
+  for (const [index, operation] of input.operations.entries()) {
+    if (!operation || operation.op !== 'copy_from_kb') continue;
+    const copy = input.kbCopies?.get(operation);
+    if (!copy) continue;
+    const expectedUnits: string[] = [];
+    const collectUnits = (nodes: ReturnType<typeof bodyViewNodes>) => {
+      for (const node of nodes) {
+        if (node.kind === 'paragraph') {
+          let text = editableText(node.xml).replace(/\r\n/g, '\n');
+          if (node.xml.includes('<w:drawing') || node.xml.includes('<w:pict')) {
+            text = text.replace(/^（图片待核对\d*）\n?/, '');
+          }
+          if (text.trim().length > 0) expectedUnits.push(text);
+        } else {
+          collectUnits(node.children);
+        }
+      }
+    };
+    for (const view of results[index].views) {
+      const node = findBodyNode(outputBody, view.address);
+      if (node) collectUnits([node]);
+    }
+    (ledger.kbCopies ??= []).push({
+      id: copyIds.get(operation)!,
+      draft: name,
+      kbId: copy.kbId,
+      kbKind: copy.kbKind,
+      sourceDigest: copy.sourceDigest,
+      mode: copy.mode,
+      expectedUnits,
+      ...(copy.mediaHashes.length > 0 ? { mediaHashes: copy.mediaHashes } : {}),
+      status: 'active',
+    });
+  }
   const marking: DocumentEdit[] = [];
   let factSequence = 0;
   for (const [index, operation] of input.operations.entries()) {
@@ -1450,7 +1525,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
               marking.push({ op: 'mark_pending', at: node.address, span: { start: 0, end: value.length } });
             } else if (reasons?.length) {
               // A drawing has XML extent even when it contributes no visible characters.
-              const images = operation.op === 'insert' && fact?.sources.some(source => source.media) ? sealRanges(node.xml) : [];
+              const images = (operation.op === 'insert' || operation.op === 'copy_from_kb') && (operation.op === 'copy_from_kb' ? input.kbCopies?.get(operation)?.mediaSources.length : fact?.sources.some(source => source.media)) ? sealRanges(node.xml) : [];
               let start = 0;
               for (const image of [...images, { start: value.length, end: value.length }]) {
                 const end = image.start;
@@ -1533,7 +1608,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const insertedChars = insertedParagraphs.reduce((sum, para) => sum + para.text.length, 0);
       if (insertedChars > 0) {
         const anchorEl = resolveAddress(xml, operation.at);
-        const insertXmlPos = operation.op === 'insert' && operation.position === 'before' ? anchorEl.start : anchorEl.end;
+        const insertXmlPos = (operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.position === 'before' ? anchorEl.start : anchorEl.end;
         recordRangeEdit(containingFact.fillId, {
           start: containingFact.offset,
           end: containingFact.offset,
@@ -1583,7 +1658,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     }
     if (containing && insertedOriginals.length) {
       const anchorEl = resolveAddress(xml, operation.at);
-      const insertXmlPos = operation.op === 'insert' && operation.position === 'before' ? anchorEl.start : anchorEl.end;
+      const insertXmlPos = (operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.position === 'before' ? anchorEl.start : anchorEl.end;
       recordRangeEdit(containing.item.id, {
         start: containing.offset,
         end: containing.offset,
@@ -1779,6 +1854,14 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     const marker = fill.sealKind === 'pending' ? `_Seal_P_${fill.id}` : `_Seal_F_${fill.id}`;
     if (beforeNames.has(marker) && !afterNames.has(marker)) {
       fill.status = 'removed';
+    }
+  }
+  const afterCopyByName = new Map(sealCopyRanges(outputXml).map(range => [range.name, range]));
+  for (const receipt of ledger.kbCopies ?? []) {
+    if (receipt.draft !== name || receipt.status === 'removed') continue;
+    const copyRange = afterCopyByName.get(`_Seal_C_${receipt.id}`);
+    if (!copyRange || !/<w:(?:p|tbl)\b/.test(outputXml.slice(copyRange.startXml, copyRange.endXml))) {
+      receipt.status = 'removed';
     }
   }
   ledger.pending.push(...added);

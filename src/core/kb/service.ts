@@ -18,7 +18,10 @@ import type {
   IngestSourceType,
   KbEntry,
   KbFields,
+  KbInclusionPolicy,
   KbKind,
+  KbPolicy,
+  KbReuseMode,
   KbValue,
   PendingBatchSummary,
   SaveInput,
@@ -26,13 +29,14 @@ import type {
 } from './types.js';
 
 const privateFields = new Set(['verified', 'verifiedAt', 'verifiedFields', '__sealVerification']);
+const policyFields = new Set(['inclusion', 'reuseMode', 'applyWhen']);
 const dateFields = new Set(['validUntil', 'issuedOn', 'establishedOn', 'signedOn']);
 const internalPrefix = '__seal';
 const encoder = new TextEncoder();
 const definedFields: Record<KbKind, ReadonlySet<string>> = {
   subject: new Set(['legalName', 'creditCode', 'legalRepresentative', 'registeredCapital', 'establishedOn', 'address', 'phone', 'email', 'bankName', 'bankAccount', 'forbiddenAffiliates', 'thirdPartyHolders', 'verifiedFields']),
-  record: new Set(['type', 'title', 'number', 'issuedOn', 'holder', 'employer', 'validUntil', 'client', 'projectName', 'amount', 'signedOn', 'files', 'source', 'tags', 'verified', 'verifiedAt']),
-  material: new Set(['title', 'tags', 'source', 'files']),
+  record: new Set(['type', 'title', 'number', 'issuedOn', 'holder', 'employer', 'validUntil', 'client', 'projectName', 'amount', 'signedOn', 'files', 'source', 'tags', 'verified', 'verifiedAt', 'inclusion', 'reuseMode', 'applyWhen']),
+  material: new Set(['title', 'tags', 'source', 'files', 'inclusion', 'reuseMode', 'applyWhen']),
 };
 const certificateTypes = new Set(['营业执照', '资质证书', '认证证书', '许可证', '人员证书']);
 const performanceTypes = new Set(['业绩合同', '验收证明']);
@@ -63,6 +67,9 @@ const kbFieldLabelsZh: Readonly<Record<string, string>> = {
   source: '来源',
   tags: '标签',
   files: '原件与图片',
+  inclusion: '引用策略',
+  reuseMode: '复用方式',
+  applyWhen: '适用条件',
 };
 
 function fieldLabel(field: string): string {
@@ -393,8 +400,30 @@ function entryPath(host: HostPort, root: string, kind: KbKind, id: string): stri
   return host.joinPath(root, kind === 'record' ? 'records' : 'materials', `${id}.md`);
 }
 
+export function entryPolicy(fields: KbFields): KbPolicy {
+  const applyWhen = typeof fields.applyWhen === 'string' && fields.applyWhen.trim()
+    ? fields.applyWhen.trim()
+    : undefined;
+  return {
+    inclusion: fields.inclusion === 'always' ? 'always' : 'on_demand',
+    reuseMode: fields.reuseMode === 'verbatim' ? 'verbatim' : 'adapt',
+    ...(applyWhen ? { applyWhen } : {}),
+  };
+}
+
+export function kbEntryContentDigest(entry: Pick<KbEntry, 'id' | 'kind' | 'fields' | 'body'>): string {
+  const canonicalFields = Object.fromEntries(
+    Object.entries(entry.fields)
+      .filter(([key, value]) => value !== undefined && !key.startsWith(internalPrefix) && !privateFields.has(key))
+      .sort(([a], [b]) => a.localeCompare(b)),
+  );
+  return sha256Hex(json([entry.kind, entry.id, canonicalFields, entry.body]));
+}
+
 function payloadFingerprint(vaultId: string, kind: KbKind, id: string, fields: KbFields, body: string): string {
-  const publicFields = Object.fromEntries(Object.entries(fields).filter(([key]) => !key.startsWith(internalPrefix) && !privateFields.has(key)));
+  const publicFields = Object.fromEntries(
+    Object.entries(fields).filter(([key]) => !key.startsWith(internalPrefix) && !privateFields.has(key) && !policyFields.has(key)),
+  );
   return sha256Hex(json([vaultId, kind, id, publicFields, body]));
 }
 
@@ -503,6 +532,7 @@ export class KnowledgeBase {
     const output: KbFields = {};
     for (const [key, value] of Object.entries(fields)) {
       if (privateFields.has(key) || key.startsWith(internalPrefix)) throw new Error('Agent 不能设置核实字段');
+      if (policyFields.has(key)) throw new Error('知识库策略字段（inclusion/reuseMode/applyWhen）只能由人在工作台通过 setPolicy 设置');
       if (typeof value === 'string') output[key] = value;
       else if (Array.isArray(value) && value.every(item => typeof item === 'string')) output[key] = [...value];
       else if (typeof value === 'boolean') output[key] = value;
@@ -585,9 +615,10 @@ export class KnowledgeBase {
     return { ids, writes, logEntries };
   }
 
-  async save(vaultId: string, input: SaveInput): Promise<KbEntry & { dismissedCount?: number; dismissedIds?: string[]; dismissedCandidateIds?: string[] }> {
+  async save(vaultId: string, input: SaveInput, actor: 'agent' | 'human' = 'agent'): Promise<KbEntry & { dismissedCount?: number; dismissedIds?: string[]; dismissedCandidateIds?: string[] }> {
     for (const key of Object.keys(input)) {
       if (privateFields.has(key) || key.startsWith(internalPrefix)) throw new Error('Agent 不能设置核实字段');
+      if (policyFields.has(key)) throw new Error('知识库策略字段（inclusion/reuseMode/applyWhen）只能由人在工作台通过 setPolicy 设置');
     }
     const fieldsInput = this.validateFields(input.kind, input.fields ?? {});
     if (input.dismissCandidateIds !== undefined && input.action !== 'create' && input.action !== 'update') {
@@ -611,11 +642,11 @@ export class KnowledgeBase {
         dismissedIds: batch.ids,
       };
     }
-    if (input.action === 'attach_file') return this.attachFile(vaultId, input);
+    if (input.action === 'attach_file') return this.attachFile(vaultId, input, actor);
     if (input.kind === 'subject' && input.action !== 'update') throw new Error('主体档案只能更新');
     if (input.action === 'delete') {
       if (!input.id || input.kind === 'subject') throw new Error('只能删除指定证据记录或写作素材');
-      return this.deleteEntry(vaultId, input.kind, input.id, 'agent');
+      return this.deleteEntry(vaultId, input.kind, input.id, actor);
     }
 
     const id = input.kind === 'subject' ? 'subject' : input.action === 'create' ? randomId() : safeId(input.id ?? '');
@@ -627,6 +658,9 @@ export class KnowledgeBase {
       ? { ids: [], writes: [], logEntries: [] }
       : await this.resolveCandidateDismissalWrites(vaultId, input.dismissCandidateIds, { allowEmpty: true });
     const current = exists ? parseEntry(await this.host.readText(path)) : { fields: {} as KbFields, body: '' };
+    if (actor === 'agent' && input.action === 'update' && entryPolicy(current.fields).reuseMode === 'verbatim') {
+      throw new Error('Agent 不能修改已标记为「原文照搬」的知识库条目内容');
+    }
     const merged: KbFields = { ...current.fields, ...fieldsInput };
     const body = input.body === undefined ? current.body : input.body;
     const changed = json(current.fields) !== json(merged) || current.body !== body;
@@ -644,11 +678,60 @@ export class KnowledgeBase {
     const text = serializeEntry(merged, body);
     await this.appendLogs(
       vaultId,
-      [{ actor: 'agent', object: `${input.kind}:${id}`, action: input.action, summary: `${input.action} 完成` }, ...dismissalBatch.logEntries],
+      [{ actor, object: `${input.kind}:${id}`, action: input.action, summary: `${input.action} 完成` }, ...dismissalBatch.logEntries],
       [{ path, data: encoder.encode(text), ...(input.action === 'create' ? { createOnly: true } : {}) }, ...dismissalBatch.writes],
     );
     const entry = await this.effectiveEntry(vaultId, input.kind, id, { fields: merged, body });
     return dismissalBatch.ids.length ? { ...entry, dismissedCandidateIds: dismissalBatch.ids } : entry;
+  }
+
+  async setPolicy(
+    vaultId: string,
+    kind: 'record' | 'material',
+    id: string,
+    policy: { inclusion?: KbInclusionPolicy; reuseMode?: KbReuseMode; applyWhen?: string },
+  ): Promise<KbEntry> {
+    if (kind !== 'record' && kind !== 'material') {
+      throw new Error('只能为证据记录或写作素材设置引用策略');
+    }
+    const entryId = safeId(id);
+    if (!policy || typeof policy !== 'object' || Array.isArray(policy)) {
+      throw new Error('引用策略参数无效');
+    }
+    for (const key of Object.keys(policy)) {
+      if (!policyFields.has(key)) throw new Error(`不支持的策略字段：${key}`);
+    }
+    if (policy.inclusion !== undefined && policy.inclusion !== 'always' && policy.inclusion !== 'on_demand') {
+      throw new Error('inclusion 必须为 always 或 on_demand');
+    }
+    if (policy.reuseMode !== undefined && policy.reuseMode !== 'verbatim' && policy.reuseMode !== 'adapt') {
+      throw new Error('reuseMode 必须为 verbatim 或 adapt');
+    }
+    if (policy.applyWhen !== undefined) {
+      if (typeof policy.applyWhen !== 'string') throw new Error('applyWhen 必须是字符串');
+      if (policy.applyWhen.trim().length > 200) throw new Error('applyWhen 长度不能超过 200 字');
+    }
+    const current = await this.readRaw(vaultId, kind, entryId);
+    const next: KbFields = { ...current.fields };
+    if (policy.inclusion === 'always') next.inclusion = 'always';
+    else if (policy.inclusion === 'on_demand') delete next.inclusion;
+    if (policy.reuseMode === 'verbatim') next.reuseMode = 'verbatim';
+    else if (policy.reuseMode === 'adapt') delete next.reuseMode;
+    if (policy.applyWhen !== undefined) {
+      const trimmed = policy.applyWhen.trim();
+      if (trimmed) next.applyWhen = trimmed;
+      else delete next.applyWhen;
+    }
+    const path = entryPath(this.host, this.vaultRoot(vaultId), kind, entryId);
+    await this.appendLog(
+      vaultId,
+      'human',
+      `${kind}:${entryId}`,
+      'set_policy',
+      json(entryPolicy(next)),
+      [{ path, data: encoder.encode(serializeEntry(next, current.body)) }],
+    );
+    return this.effectiveEntry(vaultId, kind, entryId, { fields: next, body: current.body });
   }
 
   async deleteEntry(
@@ -672,6 +755,13 @@ export class KnowledgeBase {
       throw new Error('记录不存在');
     }
     const old = await this.host.readText(path);
+    if (actor === 'agent') {
+      const parsed = parseEntry(old);
+      const policy = entryPolicy(parsed.fields);
+      if (policy.inclusion === 'always' || policy.reuseMode === 'verbatim') {
+        throw new Error('Agent 不能删除已标记为「必须放入」或「原文照搬」的知识库条目');
+      }
+    }
     if (!this.host.removeFile) throw new Error('HostPort.removeFile 不可用');
     await this.host.removeFile(path);
     try {
@@ -812,9 +902,12 @@ export class KnowledgeBase {
     return this.effectiveEntry(vaultId, kind, entryId, { fields: next, body: current.body });
   }
 
-  private async attachFile(vaultId: string, input: SaveInput): Promise<KbEntry> {
+  private async attachFile(vaultId: string, input: SaveInput, actor: 'agent' | 'human' = 'agent'): Promise<KbEntry> {
     if (!input.id || !input.file || input.kind === 'subject') throw new Error('附件必须关联一条记录或素材');
     const id = safeId(input.id), current = await this.get(vaultId, input.kind, id);
+    if (actor === 'agent' && entryPolicy(current.fields).reuseMode === 'verbatim') {
+      throw new Error('Agent 不能修改已标记为「原文照搬」的知识库条目附件');
+    }
     const fileName = input.file.fileName.split(/[\\/]/).at(-1) ?? '';
     if (!fileName || fileName === '.' || fileName === '..' || fileName.startsWith('.')) throw new Error('附件文件名无效');
     const mime = imageMime(fileName);
@@ -832,8 +925,9 @@ export class KnowledgeBase {
     if (input.kind === 'record') {
       delete nextFields.verified;
       delete nextFields.verifiedAt;
+      delete nextFields.__sealVerification;
     }
-    await this.appendLog(vaultId, 'agent', `${input.kind}:${id}`, 'attach_file', '已附加文件', [
+    await this.appendLog(vaultId, actor, `${input.kind}:${id}`, 'attach_file', '已附加文件', [
       { path: absolute, data: input.file.bytes, createOnly: true },
       { path: entryPath(this.host, this.vaultRoot(vaultId), input.kind, id), data: encoder.encode(serializeEntry(nextFields, current.body)) },
     ]);
@@ -1004,6 +1098,20 @@ export class KnowledgeBase {
         issues.push({ code: 'date_invalid', kind: entry.kind, id: entry.id, field, message: `日期字段「${fieldLabel(field)}」不是合法日历日期` });
       }
     }
+    if (entry.kind === 'record' || entry.kind === 'material') {
+      const inclusionVal = entry.fields.inclusion;
+      if (inclusionVal !== undefined && inclusionVal !== 'always' && inclusionVal !== 'on_demand') {
+        issues.push({ code: 'policy_invalid', kind: entry.kind, id: entry.id, field: 'inclusion', message: '引用策略字段「inclusion」必须为 always 或 on_demand' });
+      }
+      const reuseVal = entry.fields.reuseMode;
+      if (reuseVal !== undefined && reuseVal !== 'verbatim' && reuseVal !== 'adapt') {
+        issues.push({ code: 'policy_invalid', kind: entry.kind, id: entry.id, field: 'reuseMode', message: '复用方式字段「reuseMode」必须为 verbatim 或 adapt' });
+      }
+      const applyWhenVal = entry.fields.applyWhen;
+      if (applyWhenVal !== undefined && (typeof applyWhenVal !== 'string' || applyWhenVal.trim().length > 200)) {
+        issues.push({ code: 'policy_invalid', kind: entry.kind, id: entry.id, field: 'applyWhen', message: '适用条件字段「applyWhen」必须是 200 字以内的字符串' });
+      }
+    }
     return issues;
   }
 
@@ -1161,7 +1269,16 @@ export class KnowledgeBase {
     return { vaultId, referenceDate, records, materials, issues };
   }
 
-  async search(vaultId: string, input: { query?: string; type?: string; tags?: string[]; validity?: string; referenceDate?: string; limit?: number }): Promise<Array<{ id: string; kind: KbKind; title: string; fields: KbFields; snippet: string; validity?: string }>> {
+  async search(vaultId: string, input: {
+    query?: string;
+    type?: string;
+    tags?: string[];
+    validity?: string;
+    referenceDate?: string;
+    inclusion?: KbInclusionPolicy;
+    reuseMode?: KbReuseMode;
+    limit?: number;
+  }): Promise<Array<{ id: string; kind: KbKind; title: string; fields: KbFields; policy: KbPolicy; snippet: string; validity?: string }>> {
     await this.metadata(vaultId);
     if (!this.host.listFiles) throw new Error('HostPort.listFiles 不可用');
     const query = input.query?.trim().toLocaleLowerCase('zh-CN') ?? '';
@@ -1170,10 +1287,19 @@ export class KnowledgeBase {
     if (input.validity !== undefined && !['valid', 'expiring_soon', 'expired', 'unknown', 'not_applicable'].includes(input.validity)) throw new Error('效期筛选值无效');
     if (input.validity !== undefined && input.referenceDate === undefined) throw new Error('效期筛选需要截标日，请提供 --project 或 --reference-date YYYY-MM-DD');
     if (input.referenceDate !== undefined) assertHealthReferenceDate(input.referenceDate);
+    if (input.inclusion !== undefined && input.inclusion !== 'always' && input.inclusion !== 'on_demand') {
+      throw new Error('inclusion 筛选值必须为 always 或 on_demand');
+    }
+    if (input.reuseMode !== undefined && input.reuseMode !== 'verbatim' && input.reuseMode !== 'adapt') {
+      throw new Error('reuseMode 筛选值必须为 verbatim 或 adapt');
+    }
     const entryFiles = await this.listEntryFiles(vaultId, ['record', 'material']);
-    const results: Array<{ id: string; kind: KbKind; title: string; fields: KbFields; snippet: string; validity?: string }> = [];
+    const results: Array<{ id: string; kind: KbKind; title: string; fields: KbFields; policy: KbPolicy; snippet: string; validity?: string }> = [];
     for (const { kind, id } of entryFiles) {
       const entry = await this.get(vaultId, kind, id);
+      const policy = entryPolicy(entry.fields);
+      if (input.inclusion !== undefined && policy.inclusion !== input.inclusion) continue;
+      if (input.reuseMode !== undefined && policy.reuseMode !== input.reuseMode) continue;
       if (input.type && entry.fields.type !== input.type) continue;
       const tags = stringList(entry.fields.tags);
       if (input.tags?.some(tag => !tags.includes(tag))) continue;
@@ -1184,7 +1310,7 @@ export class KnowledgeBase {
       if (input.validity !== undefined && validity !== input.validity) continue;
       const at = query ? lower.indexOf(query) : -1;
       const snippet = at < 0 ? text.slice(0, 180) : text.slice(Math.max(0, at - 60), at + query.length + 100);
-      results.push({ id, kind, title: String(entry.fields.title ?? entry.fields.legalName ?? id), fields: entry.fields, snippet, ...(validity ? { validity } : {}) });
+      results.push({ id, kind, title: String(entry.fields.title ?? entry.fields.legalName ?? id), fields: entry.fields, policy, snippet, ...(validity ? { validity } : {}) });
       if (results.length >= limit) break;
     }
     return results;

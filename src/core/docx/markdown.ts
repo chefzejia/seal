@@ -72,7 +72,10 @@ function runs(tokens: readonly Token[], flags: InlineFlags = {}): string {
     if (token.type === 'link') return runs((token as Tokens.Link).tokens, flags);
     if (token.type === 'image') throw new Error('Markdown 图片必须通过图片插入能力处理');
     if (token.type === 'br') return '<w:r><w:br/></w:r>';
-    if (token.type === 'html') throw new Error('Markdown 内不支持原始 HTML');
+    if (token.type === 'html') {
+      if (/^<br\s*\/?>$/i.test(token.raw.trim())) return '<w:r><w:br/></w:r>';
+      throw new Error('Markdown 内不支持原始 HTML');
+    }
     const text = 'text' in token && typeof token.text === 'string' ? token.text : token.raw;
     const properties = flags.bold || flags.italic ? `<w:rPr>${flags.bold ? '<w:b/>' : ''}${flags.italic ? '<w:i/>' : ''}</w:rPr>` : '';
     return `<w:r>${properties}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;

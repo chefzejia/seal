@@ -1,6 +1,14 @@
 export type KbKind = 'subject' | 'record' | 'material';
 export type KbValue = string | string[] | boolean;
 export type KbFields = Record<string, KbValue>;
+export type KbInclusionPolicy = 'always' | 'on_demand';
+export type KbReuseMode = 'verbatim' | 'adapt';
+
+export interface KbPolicy {
+  inclusion: KbInclusionPolicy;
+  reuseMode: KbReuseMode;
+  applyWhen?: string;
+}
 
 export interface VaultMetadata {
   format: 'seal-kb-2';

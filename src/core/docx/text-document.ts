@@ -14,7 +14,7 @@ import { editableText, replaceVisibleRange } from './visible-surgery.js';
 import { remapCopiedIdentities, reserveCopiedIdentities, type RowIdentities } from './row-copies.js';
 
 export type DocumentEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'insert' }> |
-  (Extract<TextBatchEdit, { op: 'insert' }> & { images?: Uint8Array[]; pendingImages?: boolean; imageSeals?: Array<{ name: string; id: number } | undefined>; imageCaptions?: Array<string | undefined>; markdownLiterals?: ReadonlyMap<string, string> }) |
+  (Extract<TextBatchEdit, { op: 'insert' }> & { images?: Uint8Array[]; pendingImages?: boolean; imageSeals?: Array<{ name: string; id: number } | undefined>; imageCaptions?: Array<string | undefined>; markdownLiterals?: ReadonlyMap<string, string>; copySeal?: { name: string; id: number } }) |
   { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } };
 
 export function pendingImageLabel(index?: number): string {
@@ -87,6 +87,9 @@ export async function editTextDocumentWithMeta(
           return { start, end: start + token.length, value };
         });
         for (const { start, end, value } of literals.sort((a, b) => b.start - a.start)) content = replaceVisibleRange(content, start, end, value);
+      }
+      if (edit.copySeal) {
+        content = `<w:bookmarkStart w:id="${edit.copySeal.id}" w:name="${edit.copySeal.name}"/>${content}<w:bookmarkEnd w:id="${edit.copySeal.id}"/>`;
       }
       prepared.push({ ...edit, compiledXml: content });
     } else {

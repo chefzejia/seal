@@ -25,7 +25,8 @@ export const SEAL_BID_SKILL = {
      - \`quote\` 必须出现在 \`source.address\` 指向块或其前后 5 个块内（仅允许空白与全半角等价）。
      - 尚无草稿地址时，\`mustRespond: true\` 允许先设 \`responses: []\` 保存，后续在阶段二用 \`action="patch"\` 回写响应位置。
 2. **检索知识库预匹配**：
-   - 使用 \`seal_kb_search\` / \`seal_kb_get\` 检索可用的主体字段、证照记录与写作素材，梳理已具备的证据与缺失材料清单。
+   - 先用 \`seal_kb_search(inclusion="always")\` 查出全部被用户标为“必须放入”的企业记录与素材，并对照 \`seal_outline(action="get").mandatoryKb\`，将全部可用必放项挂载到启用大纲节点（确属本标不适用的由人在工作台明确排除）。
+   - 再用 \`seal_kb_search\` / \`seal_kb_get\` 检索其余可用的主体字段、证照记录与写作素材，梳理已具备的证据与缺失材料清单。
 3. **提交结构化编制大纲草案（\`seal_outline(action="save")\`）**：
    - 标明 \`volumes\`（分册名、关联 \`tender\` 与 \`ranges\`）；
    - 按文档顺序列出 \`nodes\`（\`id\`、\`volume\`、\`parentId\`、\`level\` 1–6、可选 \`number\`、\`title\`、\`kind: "template" | "authored" | "attachment"\`、\`included\`）：
@@ -53,6 +54,7 @@ export const SEAL_BID_SKILL = {
   - \`{ op: "set_cell", at, value, pending?, thirdPartyHolder? }\`
   - \`{ op: "check", at, option, checked, pending? }\`
   - \`{ op: "insert_rows", at, mode: "after" | "replace", rows, pending?, thirdPartyHolder? }\`
+  - \`{ op: "copy_from_kb", at, position: "before" | "after", kbId, pending? }\`
   - \`{ op: "mark_pending", at, find | blank, pending }\`
   - \`{ op: "insert_toc", at, position: "before" | "after", maxLevel? }\`
   - \`{ op: "insert_image", at, image, replaceText?, alignment?, pending?, thirdPartyHolder? }\`（遇到含“此处附……复印件”等占位提示文字的表格单元格或段落时，传 \`replaceText\` 精确移除该占位提示并配合 \`alignment: "center"\` 直接在原位嵌图，严禁把证件图堆在占位表外面留下空表）
@@ -64,7 +66,7 @@ export const SEAL_BID_SKILL = {
 - **内容信任 AI、严禁编造商业承诺、未知项必须标黄**：常规格式填写与表格扩展由 AI 结合知识库与招标要求直接写成正式白底正文；**但绝对禁止擅自编造招标文件或知识库均未明确的违约金比例/金额、维保折扣或免费赠送条款**（未明确或需企业拍板的条件必须保留留白或显式用 \`pending\` 标黄交由人决策）。其余需由企业决策者拍板的敏感项（报价/税率/保证金、具体交期/工期、质保/免费维保年限、实质性负偏离、签章日期、真实资料缺口、未核实 KB 引用；\`category\` 为 \`报价 | 工期交期 | 质保 | 偏离 | 承诺 | 待核对 | 其他\`）一律声明 \`pending\`。待签字盖章行仅标黄可见字段文字，不把行首缩进空白刷黄，也不连带标黄邻接的已确认项目名或日期；未核实 KB 引用会自动标为 \`待核对\`；无库模式下无法核实的硬性缺口才标待定。
 
 ### 4. 撰写自拟章节
-- 严格覆盖确认大纲中全部 \`included: true\` 节点标题（含单节 \`note\` 写作要求）并逐项对照 \`requirements.json\` 中的评分项与技术/服务要求组织正文；先调用 \`seal_kb_search\` / \`seal_kb_get\` 检索可用写作素材与企业事实，再结合本项目要求改写。
+- 严格覆盖确认大纲中全部 \`included: true\` 节点标题（含单节 \`note\` 写作要求）并逐项对照 \`requirements.json\` 中的评分项与技术/服务要求组织正文；先调用 \`seal_kb_search\` / \`seal_kb_get\` 检索可用写作素材与企业事实，对标记为 \`reuseMode: "verbatim"\`（原文照搬）的写作素材必须调用 \`copy_from_kb\` 原文复制入草稿、**严禁改写静态条款正文**（仅按实际填写其中空白或 \`【…】\` 括号占位符，无法确定的商业参数用 \`replace\` / \`mark_pending\` 局部标黄）；对 \`adapt\` 素材再结合本项目要求改写。
 - 用 \`seal_doc_edit\` 的 \`{ op: "insert", at, position: "before" | "after", markdown }\` 写出结构完整、实质响应评分细则的正文段落、实施细节与响应对照表（避免只留一句空泛提纲），不覆盖固定原文。
 - **默认白底正式正文，严禁泛化标黄**：自拟正文与常规技术偏离表/响应表直接作为正式白底内容交付，**严禁**对整章自拟方案或整张偏离表批量挂 \`pending\`，也不要通篇写“待审定”。若某段落内仅有个别数值需企业决策者拍板或存在真实资料缺口，先写出正常正文，再用 \`mark_pending\` 局部标出该短语；对于大纲中 \`materialMissing: true\` 且未绑定材料的节点，建好对应章节并留黄标占位；不编造资质、业绩与数据。
 

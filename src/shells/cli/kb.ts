@@ -2,7 +2,16 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { HostPort } from '../../core/host.js';
-import { KnowledgeBase, assertHealthReferenceDate, candidatePage, type KbEntry, type KbKind, type SaveInput } from '../../core/kb/index.js';
+import {
+  KnowledgeBase,
+  assertHealthReferenceDate,
+  candidatePage,
+  type KbEntry,
+  type KbInclusionPolicy,
+  type KbKind,
+  type KbReuseMode,
+  type SaveInput,
+} from '../../core/kb/index.js';
 import { readProject } from '../../core/bid/project.js';
 import { assertOutputIsolation } from '../output-isolation.js';
 import { prepareKbIngestInputs } from '../kb-ingest-prep.js';
@@ -64,7 +73,7 @@ export function kbHelpText(): string {
   return [
     'Seal 知识库命令行用法:',
     '  seal kb init --name <名称> [--vault <知识库ID>]',
-    '  seal kb search (--vault <ID> | --project <目录>) [--query <关键词>] [--type <类型>] [--tags <JSON数组>] [--validity <状态>] [--reference-date <YYYY-MM-DD>] [--limit <N>] [--batch <批次ID> --after <游标>]',
+    '  seal kb search (--vault <ID> | --project <目录>) [--query <关键词>] [--type <类型>] [--tags <JSON数组>] [--validity <状态>] [--inclusion <always|on_demand>] [--reuse-mode <verbatim|adapt>] [--reference-date <YYYY-MM-DD>] [--limit <N>] [--batch <批次ID> --after <游标>]',
     '  seal kb get (--vault <ID> | --project <目录>) (--subject | --id <ID> [--kind <subject|record|material>]) [--offset <N>] [--reference-date <YYYY-MM-DD>]',
     '  seal kb save (--vault <ID> | --project <目录>) --data <JSON>',
     '  seal kb ingest (--vault <ID> | --project <目录>) --files <JSON文件或目录路径数组> [--limit <1..100>]',
@@ -100,7 +109,7 @@ export async function runKnowledgeBase(host: HostPort, args: string[]): Promise<
       const after = option(rest, 'after');
       const tagsValue = option(rest, 'tags');
       if (batch !== undefined) {
-        if (['query', 'type', 'tags', 'validity'].some(name => option(rest, name) !== undefined)) throw new Error('候选批次续读使用 --batch、--after 和 --limit');
+        if (['query', 'type', 'tags', 'validity', 'inclusion', 'reuse-mode'].some(name => option(rest, name) !== undefined)) throw new Error('候选批次续读使用 --batch、--after 和 --limit');
         return kb.listCandidates(vaultId, batch, Number(option(rest, 'limit') ?? 20), after);
       }
       if (after !== undefined) throw new Error('--after 需要 --batch');
@@ -109,6 +118,8 @@ export async function runKnowledgeBase(host: HostPort, args: string[]): Promise<
         ...(option(rest, 'type') === undefined ? {} : { type: option(rest, 'type')! }),
         ...(tagsValue === undefined ? {} : { tags: JSON.parse(tagsValue) as string[] }),
         ...(option(rest, 'validity') === undefined ? {} : { validity: option(rest, 'validity')! }),
+        ...(option(rest, 'inclusion') === undefined ? {} : { inclusion: option(rest, 'inclusion')! as KbInclusionPolicy }),
+        ...(option(rest, 'reuse-mode') === undefined ? {} : { reuseMode: option(rest, 'reuse-mode')! as KbReuseMode }),
         referenceDate,
         ...(option(rest, 'limit') === undefined ? {} : { limit: Number(option(rest, 'limit')) }),
       });

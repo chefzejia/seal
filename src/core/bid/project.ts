@@ -5,6 +5,7 @@ import { bodyHintBlocks } from '../docx/document-view.js';
 import { sha256Hex } from '../docx/zip.js';
 import { isValidDate } from './dates.js';
 import { sealLedger } from './ledger-integrity.js';
+import type { SignedAuthorization } from './authorization.js';
 import type { DismissalRecord } from './dismissals.js';
 import type { PendingReason, PendingCategory } from './policy.js';
 import type { FactSource } from './facts.js';
@@ -22,6 +23,29 @@ export interface ProjectMetadata {
   drafts: string[];
   createdAt: string;
 }
+export interface KbExclusionRecord {
+  kbId: string;
+  kind: 'record' | 'material';
+  reason: string;
+  excludedAt: string;
+  entryDigest: string;
+  vaultId: string | null;
+  deadline: string;
+  authorization: SignedAuthorization;
+}
+
+export interface KbCopyReceipt {
+  id: string;
+  draft: string;
+  kbId: string;
+  kbKind: 'material';
+  sourceDigest: string;
+  mode: 'markdown' | 'docx';
+  expectedUnits: string[];
+  mediaHashes?: string[];
+  status?: 'active' | 'removed';
+}
+
 export interface ProjectLedger {
   format: 'seal-ledger-1';
   fills: FactFill[];
@@ -30,6 +54,8 @@ export interface ProjectLedger {
   acceptedChanges: unknown[];
   requirements: unknown[];
   outlineConfirmation?: OutlineConfirmation;
+  kbExclusions?: KbExclusionRecord[];
+  kbCopies?: KbCopyReceipt[];
   drafts: Record<string, string>;
   bases?: Record<string, string>;
   tenders?: Record<string, string>;
