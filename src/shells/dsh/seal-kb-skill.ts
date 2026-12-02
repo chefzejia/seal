@@ -15,7 +15,7 @@ export const SEAL_KB_SKILL = {
 
 ### 1. 多格式材料入库（\`seal_kb_ingest\`）
 - 若用户直接给出文件或资料文件夹路径，调用 \`seal_kb_ingest(vaultId, files=[...])\`；支持直接传入混合文件路径或本地目录路径：
-  - Word（\`.docx\` / \`.doc\`）：按大纲章节拆分候选并提取内嵌图片；
+  - Word（\`.docx\` / \`.doc\`）：按大纲章节拆分候选、提取内嵌图片，并自动将验证后的 \`.docx\` 源文件无损存档至 \`files/<batchId>/source-N/source.docx\`，同时在每条正文候选写入 \`sourceDocx\` 与 \`sourceRange\`（块区间 \`p:N..t:M\`）；
   - PDF（\`.pdf\`，含电子版与纯扫描件）：提取文本层并按页渲染高清可挂载 PNG（存档原 PDF），超过安全渲染上限时透明返回 \`truncatedPages\`；
   - 散装图片（\`.png\` / \`.jpg\` / \`.jpeg\` / \`.gif\` / \`.bmp\` / \`.tif\` / \`.tiff\` / \`.svg\` / \`.wmf\` / \`.emf\` / \`.webp\`）：真实验码，\`.webp\` 自动转为 \`.png\`；
   - 表格（\`.xlsx\` / \`.xls\` / \`.ods\` / \`.csv\` / \`.tsv\`）与纯文本（\`.txt\` / \`.md\`）：按工作表/行窗或段落分块转为候选。
@@ -29,7 +29,7 @@ export const SEAL_KB_SKILL = {
 - 遇到含扫描件或内嵌图片的候选（包括 Word 母本拆出的图片、PDF 渲染页与散装图片）时，检查候选 \`files\` / \`imageFiles\` 与正文中的图片相对路径，直接读取 \`<vaultRoot>/<relPath>\` 查看图像内容，按允许字段清单提取（严禁传 \`verified\`、\`verifiedAt\`、\`verifiedFields\` 或 \`__seal*\`）：
   - **主体档案（\`subject\`）允许字段**：\`legalName\`、\`creditCode\`（18 位统一社会信用代码，须符合 GB 32100 校验位）、\`legalRepresentative\`、\`registeredCapital\`、\`establishedOn\`（\`YYYY-MM-DD\`）、\`address\`、\`phone\`、\`email\`、\`bankName\`、\`bankAccount\`、\`forbiddenAffiliates\`（字符串数组）、\`thirdPartyHolders\`（字符串数组）；
   - **证据记录（\`record\`）允许字段**：\`type\`（\`营业执照 | 资质证书 | 认证证书 | 许可证 | 人员证书 | 社保证明 | 业绩合同 | 验收证明 | 财务审计 | 纳税证明 | 信用证明 | 授权文件 | 其他\`）、\`title\`、\`number\`、\`holder\`（人员证书另填 \`employer\`）、\`issuedOn\`（\`YYYY-MM-DD\`）、\`validUntil\`（\`YYYY-MM-DD\` / \`长期\` / 明确写明时填 \`不适用\`）、\`client\`、\`projectName\`、\`amount\`、\`signedOn\`（\`YYYY-MM-DD\`）、\`files\`（库内相对路径字符串数组）、\`source\`、\`tags\`（字符串数组）；
-  - **写作素材（\`material\`）允许字段**：\`title\`、\`tags\`（字符串数组）、\`source\`、\`files\`（库内相对路径字符串数组）；公司简介、方案段落、工艺说明、案例描述写入 \`body\`。
+  - **写作素材（\`material\`）允许字段**：\`title\`、\`tags\`（字符串数组）、\`source\`、\`files\`（库内相对路径字符串数组）、\`sourceDocx\`（可选，须与 \`sourceRange\` 成对，指向库内存档的 \`files/.../*.docx\`）、\`sourceRange\`（可选，块区间如 \`p:N..t:M\`）；公司简介、方案段落、工艺说明、案例描述写入 \`body\`。凡从 \`.docx\` 候选保存为写作素材时，**务必保留**候选自带的 \`sourceDocx\` 与 \`sourceRange\`（仅在确认拆错块时手动微调区间，不得随意丢弃），以便后续编标时直接从原 \`.docx\` 跨文档无损克隆表格、样式、列表与图片。
 - **以最新有效证照原图为准**：当历史文字表格（如旧企业基本情况表）与最新证照原图（如新版营业执照、基本存款账户信息）中的注册资本、成立日期、法定代表人、住所、开户行或经营范围存在冲突时，主体档案与证照记录必须以最新有效证照原图为准，并在正文注明与旧文字表的差异供人核实；营业执照的完整「经营范围」须一并转录入营业执照记录正文，方便后续编标引用。
 
 ### 4. 保存建档、挂载库内图片并批量清理候选（\`seal_kb_save\`）

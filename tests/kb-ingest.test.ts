@@ -63,11 +63,16 @@ test('master ingest creates outline candidates, preserves tagged headings, image
   assert.match(unlinkedMarkdown, /主体与用途待核实/);
   assert.match(unlinkedMarkdown, /!\[母本图片\]/);
   const allFiles = await host.listFiles!(vaultRoot);
-  const importedPng = allFiles.filter(file => file.startsWith('files/batch-synthetic/'));
+  const importedPng = allFiles.filter(file => file.startsWith('files/batch-synthetic/') && file.endsWith('.png'));
   assert.equal(importedPng.length, 4);
   assert.ok(importedPng.some(file => file.includes('/source-1/')));
   assert.ok(importedPng.some(file => file.includes('/source-2/')));
   for (const file of importedPng) assert.ok((await fs.readFile(path.join(vaultRoot, file))).equals(Buffer.from(originalImage)));
+  const archivedDocx = allFiles.filter(file => file.startsWith('files/batch-synthetic/') && file.endsWith('/source.docx'));
+  assert.equal(archivedDocx.length, 2);
+  assert.ok(archivedDocx.includes('files/batch-synthetic/source-1/source.docx'));
+  assert.ok(archivedDocx.includes('files/batch-synthetic/source-2/source.docx'));
+  for (const file of archivedDocx) assert.ok((await fs.readFile(path.join(vaultRoot, file))).equals(Buffer.from(bytes)));
   await assert.rejects(ingestMasterDocuments({
     host, vaultRoot, sourcePaths: [source], stagingRoot: path.join(root, 'staging-again'), batchId: report.batchId,
   }), /入库批次已存在/);

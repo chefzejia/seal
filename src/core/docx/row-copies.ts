@@ -22,6 +22,7 @@ export function fillEmptyCellParagraph(xml: string, run: string): string {
 export interface RowIdentities {
   drawing: number; anchor: number; usedDrawings: Set<number>; usedAnchors: Set<number>;
   names?: Set<string>; markers?: Set<number>;
+  bookmarkNameMap?: Map<string, string>;
   copyReference?: (kind: 'comment' | 'footnote' | 'endnote', id: string, identities: RowIdentities) => string;
 }
 
@@ -64,7 +65,7 @@ export function remapCopiedIdentities(copy: string, identities: RowIdentities): 
         }
       }
       return `w:id="${markerIds.get(key)}"`;
-    }).replace(/\bw:name\s*=\s*(["'])([^"']+)\1/, (_attribute, _quote: string, old: string) => { const name = freshName(old); names.set(old, name); return `w:name="${name}"`; });
+    }).replace(/\bw:name\s*=\s*(["'])([^"']+)\1/, (_attribute, _quote: string, old: string) => { const name = freshName(old); names.set(old, name); identities.bookmarkNameMap?.set(old, name); return `w:name="${name}"`; });
   });
   copy = copy.replace(/<v:(?:shape|shapetype)\b[^>]*>/g, tag => tag.replace(/\b(id|o:spid)\s*=\s*(["'])([^"']+)\2/g, (_attribute, key: string, _quote: string, old: string) => { const name = objects.get(old) ?? freshName(old); objects.set(old, name); return `${key}="${name}"`; }));
   copy = copy.replace(/\b(w:anchor|ShapeID|type)\s*=\s*(["'])([^"']+)\2/g, (attribute, key: string, _quote: string, old: string) => {

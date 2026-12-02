@@ -446,6 +446,8 @@ const fieldLabels: Record<"zh" | "en", Readonly<Record<string, string>>> = {
     source: "来源",
     tags: "标签",
     files: "原件与图片",
+    sourceDocx: "原 Word 源文件",
+    sourceRange: "原 Word 范围",
     inclusion: "默认放入策略",
     reuseMode: "内容复用方式",
     applyWhen: "适用条件",
@@ -477,6 +479,8 @@ const fieldLabels: Record<"zh" | "en", Readonly<Record<string, string>>> = {
     source: "Source",
     tags: "Tags",
     files: "Originals and images",
+    sourceDocx: "Source DOCX",
+    sourceRange: "Source DOCX block range",
     inclusion: "Inclusion policy",
     reuseMode: "Reuse mode",
     applyWhen: "Apply condition",
@@ -540,6 +544,8 @@ export function formatHealthIssueMessage(
         return "Entry could not be parsed";
       case "policy_invalid":
         return issue.message || "Knowledge base policy field is invalid";
+      case "source_docx_invalid":
+        return issue.message || "Source DOCX reference or block range is invalid";
       case "record_duplicate":
         return "Duplicate record with the same type and number";
       case "file_missing":
@@ -565,6 +571,8 @@ export function formatHealthIssueMessage(
       return label ? `字段「${label}」核实签名无效或内容已变化` : issue.message;
     case "policy_invalid":
       return issue.message || "知识库策略字段无效";
+    case "source_docx_invalid":
+      return issue.message || "原 Word 源文件引用或块范围无效";
     default:
       return issue.message;
   }

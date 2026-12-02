@@ -5,21 +5,21 @@ import { applyTextBatch, applyTextBatchWithMeta, type AppliedTocEffect, type Tex
 import { ensureUpdateFieldsSetting, hasCustomPageNumbering, patchTocPageNumbers, resolveTocPageNumbers } from './toc.js';
 import { writeZip } from './zip.js';
 import { headingStyles, xmlAttributes } from './outline.js';
-import { imageParagraph, prepareImage, startCellBlocks, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
+import { imageParagraph, pendingImageLabel, prepareImage, startCellBlocks, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
 import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from './markdown.js';
 import { fitImageLayout, layoutBox } from './layout.js';
 import { isCellEdgeBlock, resolveAddress } from './addresses.js';
 import { extractFirstParagraphPr, sanitizeInsertedBodyParagraphPr, xmlElements } from './xml.js';
 import { editableText, replaceVisibleRange } from './visible-surgery.js';
 import { remapCopiedIdentities, reserveCopiedIdentities, type RowIdentities } from './row-copies.js';
+import { importDocxBlocks } from './block-import.js';
 
 export type DocumentEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'insert' }> |
   (Extract<TextBatchEdit, { op: 'insert' }> & { images?: Uint8Array[]; pendingImages?: boolean; imageSeals?: Array<{ name: string; id: number } | undefined>; imageCaptions?: Array<string | undefined>; markdownLiterals?: ReadonlyMap<string, string>; copySeal?: { name: string; id: number } }) |
-  { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } };
+  { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } } |
+  { op: 'import_docx_blocks'; at: string; position: 'before' | 'after'; sourceDocx: Uint8Array; sourceRange: { from: string; to: string }; pendingImages?: boolean; copySeal?: { name: string; id: number } };
 
-export function pendingImageLabel(index?: number): string {
-  return `（图片待核对${index === undefined ? '' : index + 1}）`;
-}
+export { pendingImageLabel } from './image-insert.js';
 
 /** Apply text operations in memory and return bytes + TOC metadata only after package structure validates. */
 export async function editTextDocumentWithMeta(
@@ -27,10 +27,25 @@ export async function editTextDocumentWithMeta(
   edits: readonly DocumentEdit[],
   host: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'> = {},
   pendingFacts?: ReadonlySet<string>,
-): Promise<{ bytes: Uint8Array; tocEffects: AppliedTocEffect[]; nonTocInsertedAddresses: Map<number, string[]> }> {
+): Promise<{
+  bytes: Uint8Array;
+  tocEffects: AppliedTocEffect[];
+  nonTocInsertedAddresses: Map<number, string[]>;
+  importedMediaHashes: Map<number, string[]>;
+}> {
   const parts = await validatePackageStructure(source);
   const document = new TextDecoder('utf-8', { fatal: true }).decode(parts.get('word/document.xml')!);
   const styles = parts.get('word/styles.xml'), drawings: string[] = [], prepared: TextBatchEdit[] = [];
+  const importedMediaHashes = new Map<number, string[]>();
+  const reservedBookmarkIds = new Set<number>();
+  for (const edit of edits) {
+    if ('seal' in edit && edit.seal) reservedBookmarkIds.add(edit.seal.id);
+    if ('copySeal' in edit && edit.copySeal) reservedBookmarkIds.add(edit.copySeal.id);
+    if (edit.op === 'insert' && edit.imageSeals) {
+      for (const seal of edit.imageSeals) if (seal) reservedBookmarkIds.add(seal.id);
+    }
+  }
+  let extraXmlScratch = '';
   const stylesXml = styles ? new TextDecoder('utf-8', { fatal: true }).decode(styles) : '';
   const headingMap = headingStyles(stylesXml);
   for (const edit of edits) {
@@ -39,7 +54,7 @@ export async function editTextDocumentWithMeta(
       if (!['paragraph', 'table', 'cell'].includes(target.kind)) throw new Error('图片位置必须是段落、表格或单元格');
       const position = target.kind === 'cell' ? target.start + 1 : target.end;
       const options = { caption: edit.imageLabel, stylesXml, paragraph: false };
-      const drawing = await prepareImage(parts, document + drawings.join(''), edit.image);
+      const drawing = await prepareImage(parts, document + drawings.join('') + extraXmlScratch, edit.image);
       drawings.push(drawing);
       prepared.push({
         op: 'insert_prepared_image',
@@ -52,6 +67,29 @@ export async function editTextDocumentWithMeta(
         ...(edit.replaceText !== undefined ? { replaceText: edit.replaceText } : {}),
         seal: edit.seal,
         widthTwips: layoutBox(document, position, options).width / 635,
+      });
+    } else if (edit.op === 'import_docx_blocks') {
+      const editIndex = prepared.length;
+      const imported = await importDocxBlocks({
+        targetParts: parts,
+        targetDocumentXml: document,
+        existingExtraXml: drawings.join('') + extraXmlScratch,
+        reservedBookmarkIds,
+        at: edit.at,
+        position: edit.position,
+        sourceDocx: edit.sourceDocx,
+        sourceRange: edit.sourceRange,
+        pendingImages: edit.pendingImages,
+        copySeal: edit.copySeal,
+      });
+      extraXmlScratch += imported.compiledXml;
+      importedMediaHashes.set(editIndex, imported.mediaHashes);
+      prepared.push({
+        op: 'insert',
+        at: edit.at,
+        position: edit.position,
+        markdown: '',
+        compiledXml: imported.compiledXml,
       });
     } else if (edit.op === 'insert') {
       const parsed = markdownImageTokens(edit.markdown);
@@ -71,7 +109,7 @@ export async function editTextDocumentWithMeta(
         const imagePosition = preview.indexOf(placeholder);
         if (imagePosition < 0 || preview.indexOf(placeholder, imagePosition + placeholder.length) >= 0) throw new Error('Markdown 图片位置不唯一');
         const imageOptions = { caption: label + (caption ?? ''), stylesXml, paragraph: false };
-        const drawing = await prepareImage(parts, preview + drawings.join(''), edit.images![index]);
+        const drawing = await prepareImage(parts, preview + drawings.join('') + extraXmlScratch, edit.images![index]);
         drawings.push(drawing);
         const atomic = !!label || !!caption;
         captioned.set(placeholder, { paragraph: imageParagraph(drawing, label + (caption ?? ''), pending, seal, atomic), width: layoutBox(preview, imagePosition, imageOptions).width / 635, atomic });
@@ -91,6 +129,7 @@ export async function editTextDocumentWithMeta(
       if (edit.copySeal) {
         content = `<w:bookmarkStart w:id="${edit.copySeal.id}" w:name="${edit.copySeal.name}"/>${content}<w:bookmarkEnd w:id="${edit.copySeal.id}"/>`;
       }
+      extraXmlScratch += content;
       prepared.push({ ...edit, compiledXml: content });
     } else {
       prepared.push(edit);
@@ -124,15 +163,17 @@ export async function editTextDocumentWithMeta(
     parts.set(file, new TextEncoder().encode(xml.slice(0, nodes[root].closeStart) + clone + xml.slice(nodes[root].closeStart)));
     return next;
   };
+  const latestStyles = parts.get('word/styles.xml');
+  const latestStylesXml = latestStyles ? new TextDecoder('utf-8', { fatal: true }).decode(latestStyles) : '';
   const hasToc = prepared.some(edit => edit.op === 'insert_toc');
   const batchResult = applyTextBatchWithMeta(document, prepared, {
     headingStyles: headingMap,
     copyReference,
     pendingFacts,
-    stylesXml,
+    stylesXml: latestStylesXml,
     ...(hasToc && host.extractDocxPageTexts ? { tocPlaceholderPage: '1' } : {}),
   });
-  let edited = fitImageLayout(batchResult.xml, stylesXml);
+  let edited = fitImageLayout(batchResult.xml, latestStylesXml);
   if (hasToc) ensureUpdateFieldsSetting(parts);
   parts.set('word/document.xml', new TextEncoder().encode(edited));
   let result = await writeZip(parts);
@@ -167,6 +208,7 @@ export async function editTextDocumentWithMeta(
     bytes: result,
     tocEffects: batchResult.tocEffects,
     nonTocInsertedAddresses: batchResult.nonTocInsertedAddresses,
+    importedMediaHashes,
   };
 }
 

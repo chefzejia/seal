@@ -36,7 +36,7 @@ const encoder = new TextEncoder();
 const definedFields: Record<KbKind, ReadonlySet<string>> = {
   subject: new Set(['legalName', 'creditCode', 'legalRepresentative', 'registeredCapital', 'establishedOn', 'address', 'phone', 'email', 'bankName', 'bankAccount', 'forbiddenAffiliates', 'thirdPartyHolders', 'verifiedFields']),
   record: new Set(['type', 'title', 'number', 'issuedOn', 'holder', 'employer', 'validUntil', 'client', 'projectName', 'amount', 'signedOn', 'files', 'source', 'tags', 'verified', 'verifiedAt', 'inclusion', 'reuseMode', 'applyWhen']),
-  material: new Set(['title', 'tags', 'source', 'files', 'inclusion', 'reuseMode', 'applyWhen']),
+  material: new Set(['title', 'tags', 'source', 'files', 'sourceDocx', 'sourceRange', 'inclusion', 'reuseMode', 'applyWhen']),
 };
 const certificateTypes = new Set(['营业执照', '资质证书', '认证证书', '许可证', '人员证书']);
 const performanceTypes = new Set(['业绩合同', '验收证明']);
@@ -67,6 +67,8 @@ const kbFieldLabelsZh: Readonly<Record<string, string>> = {
   source: '来源',
   tags: '标签',
   files: '原件与图片',
+  sourceDocx: '原 Word 源文件',
+  sourceRange: '原 Word 范围',
   inclusion: '引用策略',
   reuseMode: '复用方式',
   applyWhen: '适用条件',
@@ -400,6 +402,27 @@ function entryPath(host: HostPort, root: string, kind: KbKind, id: string): stri
   return host.joinPath(root, kind === 'record' ? 'records' : 'materials', `${id}.md`);
 }
 
+export function isValidSourceDocxPath(value: string): boolean {
+  if (typeof value !== 'string') return false;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed !== value || trimmed.includes('\\')) return false;
+  const segments = trimmed.split('/');
+  if (segments.some(segment => !segment || segment === '.' || segment === '..')) return false;
+  return /^files\/(?:[\p{L}\p{N}_.() -]+\/)*[\p{L}\p{N}_.() -]+\.docx$/iu.test(trimmed);
+}
+
+export function isValidSourceRange(value: string): boolean {
+  return typeof value === 'string' && /^(?:p|t):(?:0|[1-9]\d*)\.\.(?:p|t):(?:0|[1-9]\d*)$/.test(value);
+}
+
+export function parseSourceRange(value: string): { from: string; to: string } {
+  if (!isValidSourceRange(value)) {
+    throw new Error(`原 Word 块范围格式无效（应为 p:N..p:M 或 p:N..t:M）：${value}`);
+  }
+  const [from, to] = value.split('..');
+  return { from, to };
+}
+
 export function entryPolicy(fields: KbFields): KbPolicy {
   const applyWhen = typeof fields.applyWhen === 'string' && fields.applyWhen.trim()
     ? fields.applyWhen.trim()
@@ -411,13 +434,20 @@ export function entryPolicy(fields: KbFields): KbPolicy {
   };
 }
 
-export function kbEntryContentDigest(entry: Pick<KbEntry, 'id' | 'kind' | 'fields' | 'body'>): string {
+export function kbEntryContentDigest(
+  entry: Pick<KbEntry, 'id' | 'kind' | 'fields' | 'body'>,
+  options?: { sourceDocxSha256?: string },
+): string {
   const canonicalFields = Object.fromEntries(
     Object.entries(entry.fields)
       .filter(([key, value]) => value !== undefined && !key.startsWith(internalPrefix) && !privateFields.has(key))
       .sort(([a], [b]) => a.localeCompare(b)),
   );
-  return sha256Hex(json([entry.kind, entry.id, canonicalFields, entry.body]));
+  const payload =
+    options?.sourceDocxSha256 !== undefined
+      ? [entry.kind, entry.id, canonicalFields, entry.body, { sourceDocxSha256: options.sourceDocxSha256 }]
+      : [entry.kind, entry.id, canonicalFields, entry.body];
+  return sha256Hex(json(payload));
 }
 
 function payloadFingerprint(vaultId: string, kind: KbKind, id: string, fields: KbFields, body: string): string {
@@ -546,6 +576,21 @@ export class KnowledgeBase {
       if (typeof value !== 'string' || value === '' || field === 'validUntil' && ['长期', '不适用'].includes(value)) continue;
       if (!validDate(value)) throw new Error(`日期字段「${field}」必须为合法 YYYY-MM-DD`);
     }
+    if ('sourceDocx' in output || 'sourceRange' in output) {
+      if (kind !== 'material') {
+        throw new Error('sourceDocx 与 sourceRange 仅支持写作素材（material）');
+      }
+      if ('sourceDocx' in output) {
+        if (typeof output.sourceDocx !== 'string' || (output.sourceDocx !== '' && !isValidSourceDocxPath(output.sourceDocx))) {
+          throw new Error('sourceDocx 必须指向库内 files/ 目录下的 .docx 相对路径（或传空字符串清除）');
+        }
+      }
+      if ('sourceRange' in output) {
+        if (typeof output.sourceRange !== 'string' || (output.sourceRange !== '' && !isValidSourceRange(output.sourceRange))) {
+          throw new Error('sourceRange 格式必须为 p:N..p:M 或 p:N..t:M（或传空字符串清除）');
+        }
+      }
+    }
     return output;
   }
 
@@ -662,6 +707,15 @@ export class KnowledgeBase {
       throw new Error('Agent 不能修改已标记为「原文照搬」的知识库条目内容');
     }
     const merged: KbFields = { ...current.fields, ...fieldsInput };
+    if (input.kind === 'material') {
+      if (merged.sourceDocx === '') delete merged.sourceDocx;
+      if (merged.sourceRange === '') delete merged.sourceRange;
+      const hasSourceDocx = typeof merged.sourceDocx === 'string' && merged.sourceDocx !== '';
+      const hasSourceRange = typeof merged.sourceRange === 'string' && merged.sourceRange !== '';
+      if (hasSourceDocx !== hasSourceRange) {
+        throw new Error('sourceDocx 与 sourceRange 必须成对设置（或同时留空清除）');
+      }
+    }
     const body = input.body === undefined ? current.body : input.body;
     const changed = json(current.fields) !== json(merged) || current.body !== body;
     if (input.kind === 'record' && changed) {
@@ -800,7 +854,10 @@ export class KnowledgeBase {
     for (const rel of entryFiles) {
       try {
         const parsed = parseEntry(await this.host.readText(this.host.joinPath(root, rel)));
-        for (const fileRef of stringList(parsed.fields.files)) {
+        for (const fileRef of [
+          ...stringList(parsed.fields.files),
+          ...stringList(parsed.fields.sourceDocx),
+        ]) {
           for (const normalized of normalizeBatchFileRefs(fileRef, batchId)) {
             referenced.add(normalized);
           }
@@ -1112,6 +1169,25 @@ export class KnowledgeBase {
         issues.push({ code: 'policy_invalid', kind: entry.kind, id: entry.id, field: 'applyWhen', message: '适用条件字段「applyWhen」必须是 200 字以内的字符串' });
       }
     }
+    if (entry.kind === 'material') {
+      const rawSourceDocx = entry.fields.sourceDocx;
+      const rawSourceRange = entry.fields.sourceRange;
+      if (rawSourceDocx !== undefined && (typeof rawSourceDocx !== 'string' || !isValidSourceDocxPath(rawSourceDocx))) {
+        issues.push({ code: 'source_docx_invalid', kind: entry.kind, id: entry.id, field: 'sourceDocx', message: '原 Word 源文件路径（sourceDocx）无效，必须指向库内 files/ 下的 .docx 文件' });
+      }
+      if (rawSourceRange !== undefined && (typeof rawSourceRange !== 'string' || !isValidSourceRange(rawSourceRange))) {
+        issues.push({ code: 'source_docx_invalid', kind: entry.kind, id: entry.id, field: 'sourceRange', message: '原 Word 块范围（sourceRange）格式无效，应为 p:N..p:M 或 p:N..t:M' });
+      }
+      if ((rawSourceDocx !== undefined) !== (rawSourceRange !== undefined)) {
+        issues.push({
+          code: 'source_docx_invalid',
+          kind: entry.kind,
+          id: entry.id,
+          field: rawSourceDocx === undefined ? 'sourceDocx' : 'sourceRange',
+          message: '原 Word 源文件（sourceDocx）与块范围（sourceRange）必须成对出现',
+        });
+      }
+    }
     return issues;
   }
 
@@ -1187,6 +1263,25 @@ export class KnowledgeBase {
         }
       }
       cache?.set(cacheKey, 'ok');
+    }
+    if (entry.kind === 'material' && typeof entry.fields.sourceDocx === 'string' && entry.fields.sourceDocx.trim() !== '') {
+      const relDocx = entry.fields.sourceDocx;
+      if (isValidSourceDocxPath(relDocx)) {
+        const cacheKey = `docx:${relDocx}`;
+        const cached = cache?.get(cacheKey);
+        if (cached === 'file_missing') {
+          issues.push({ code: 'file_missing', kind: entry.kind, id: entry.id, field: 'sourceDocx', message: `引用的原 Word 源文件缺失：${relDocx}` });
+        } else if (cached !== 'ok') {
+          const stored = this.host.joinPath(this.vaultRoot(vaultId), relDocx);
+          const stat = await this.host.stat(stored);
+          if (!stat.exists || stat.isDirectory || stat.size === 0) {
+            cache?.set(cacheKey, 'file_missing');
+            issues.push({ code: 'file_missing', kind: entry.kind, id: entry.id, field: 'sourceDocx', message: `引用的原 Word 源文件缺失：${relDocx}` });
+          } else {
+            cache?.set(cacheKey, 'ok');
+          }
+        }
+      }
     }
     return issues;
   }

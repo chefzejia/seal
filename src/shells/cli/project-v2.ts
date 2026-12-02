@@ -49,8 +49,11 @@ import { markdownImageTokens } from "../../core/docx/markdown.js";
 import { sha256Hex } from "../../core/docx/zip.js";
 import {
   entryPolicy,
+  isValidSourceDocxPath,
+  isValidSourceRange,
   kbEntryContentDigest,
   KnowledgeBase,
+  parseSourceRange,
 } from "../../core/kb/index.js";
 import {
   resolveFactReferences,
@@ -515,6 +518,60 @@ async function readQuoteSource(
   throw new Error("原文引用暂只支持 DOCX、TXT 或 Markdown 文件");
 }
 
+async function readSafeVaultSourceDocx(
+  host: HostPort,
+  physicalVaultRoot: string,
+  rawSourceDocx: string,
+  kbId?: string,
+): Promise<Uint8Array> {
+  const label = kbId ? `「${kbId}」` : "";
+  if (!isValidSourceDocxPath(rawSourceDocx)) {
+    throw new Error(`知识库写作素材${label}的 sourceDocx 路径无效：${rawSourceDocx}`);
+  }
+  const candidate = path.resolve(physicalVaultRoot, rawSourceDocx);
+  let statInfo;
+  try {
+    statInfo = await lstat(candidate);
+  } catch {
+    throw new Error(`知识库素材关联的原 Word 源文件缺失：${rawSourceDocx}`);
+  }
+  if (!statInfo.isFile() || statInfo.isSymbolicLink() || statInfo.size === 0) {
+    throw new Error(`知识库素材关联的原 Word 源文件无效或不可读：${rawSourceDocx}`);
+  }
+  const physical = await realpath(candidate);
+  if (!inside(physicalVaultRoot, physical)) {
+    throw new Error(`知识库素材关联的原 Word 源文件路径越界：${rawSourceDocx}`);
+  }
+  return host.readBytes(physical);
+}
+
+async function computeMaterialContentDigest(
+  host: HostPort,
+  physicalVaultRoot: string | null,
+  material: KbEntry,
+  cache?: Map<string, string>,
+): Promise<string> {
+  const rawSourceDocx = material.fields.sourceDocx;
+  if (typeof rawSourceDocx !== "string" || !rawSourceDocx.trim()) {
+    return kbEntryContentDigest(material);
+  }
+  let sourceDocxSha256 = cache?.get(rawSourceDocx);
+  if (sourceDocxSha256 === undefined) {
+    if (!physicalVaultRoot) {
+      sourceDocxSha256 = "missing_or_unreadable";
+    } else {
+      try {
+        const bytes = await readSafeVaultSourceDocx(host, physicalVaultRoot, rawSourceDocx, material.id);
+        sourceDocxSha256 = sha256Hex(bytes);
+      } catch {
+        sourceDocxSha256 = "missing_or_unreadable";
+      }
+    }
+    cache?.set(rawSourceDocx, sourceDocxSha256);
+  }
+  return kbEntryContentDigest(material, { sourceDocxSha256 });
+}
+
 async function loadFactContext(
   host: HostPort,
   root: string,
@@ -572,6 +629,13 @@ async function loadFactContext(
           kb.get(project.vaultId, "subject"),
           kb.health(project.vaultId, project.deadline, { checkImages: "none" }),
         ]);
+      let vaultPhysicalRoot: string | null = null;
+      try {
+        vaultPhysicalRoot = await realpath(kb.vaultRoot(project.vaultId));
+      } catch {
+        vaultPhysicalRoot = null;
+      }
+      const sourceDocxHashCache = new Map<string, string>();
       subject = currentSubject;
       for (const record of health.records) {
         records.set(record.id, record);
@@ -647,7 +711,12 @@ async function loadFactContext(
       for (const material of health.materials ?? []) {
         kbMaterials.set(material.id, material);
         const policy = entryPolicy(material.fields);
-        const digest = kbEntryContentDigest(material);
+        const digest = await computeMaterialContentDigest(
+          host,
+          vaultPhysicalRoot,
+          material,
+          sourceDocxHashCache,
+        );
         kbPolicies.set(material.id, policy);
         kbEntryDigests.set(material.id, digest);
         policyItemsForDigest.push({
@@ -1057,6 +1126,14 @@ async function resolveOperations(
         if (operation.position !== "before" && operation.position !== "after") {
           throw new Error("copy_from_kb 的 position 必须为 before 或 after");
         }
+        if (
+          operation.mode !== undefined &&
+          operation.mode !== "auto" &&
+          operation.mode !== "docx" &&
+          operation.mode !== "markdown"
+        ) {
+          throw new Error("copy_from_kb 的 mode 必须为 auto、docx 或 markdown");
+        }
         if (typeof operation.kbId !== "string" || !/^[\p{L}\p{N}-]+$/u.test(operation.kbId)) {
           throw new Error("copy_from_kb 的 kbId 无效");
         }
@@ -1074,6 +1151,47 @@ async function resolveOperations(
             );
           }
           throw new Error(`知识库写作素材不存在：${operation.kbId}`);
+        }
+        const requestedMode = operation.mode ?? "auto";
+        const rawSourceDocx = material.fields.sourceDocx;
+        const rawSourceRange = material.fields.sourceRange;
+        const hasSourceDocxField = typeof rawSourceDocx === "string" && rawSourceDocx.trim() !== "";
+        const hasSourceRangeField = typeof rawSourceRange === "string" && rawSourceRange.trim() !== "";
+        if (
+          requestedMode === "docx" ||
+          (requestedMode === "auto" && (hasSourceDocxField || hasSourceRangeField || rawSourceDocx !== undefined || rawSourceRange !== undefined))
+        ) {
+          if (typeof rawSourceDocx !== "string" || typeof rawSourceRange !== "string" || !rawSourceDocx.trim() || !rawSourceRange.trim()) {
+            throw new Error(
+              `知识库写作素材「${operation.kbId}」缺少完整的 sourceDocx 或 sourceRange，无法按 Word 原样导入；请补齐字段或传入 mode: "markdown"`,
+            );
+          }
+          if (!isValidSourceRange(rawSourceRange)) {
+            throw new Error(`知识库写作素材「${operation.kbId}」的 sourceRange 格式无效：${rawSourceRange}`);
+          }
+          const kbRoot = knowledgeBasesRoot();
+          const vaultRoot = new KnowledgeBase(host, kbRoot).vaultRoot(project.vaultId);
+          const physicalVaultRoot = await realpath(vaultRoot);
+          const sourceDocxBytes = await readSafeVaultSourceDocx(
+            host,
+            physicalVaultRoot,
+            rawSourceDocx,
+            operation.kbId,
+          );
+          const sourceRange = parseSourceRange(rawSourceRange);
+          kbCopies.set(operation, {
+            kbId: material.id,
+            kbKind: "material",
+            sourceDigest: kbEntryContentDigest(material, {
+              sourceDocxSha256: sha256Hex(sourceDocxBytes),
+            }),
+            mode: "docx",
+            sourceDocxBytes,
+            sourceRange,
+            sourceDocxRel: rawSourceDocx,
+          });
+          resolvedOperations.push(operation);
+          continue;
         }
         let markdown = material.body;
         if (!markdown.trim()) {
@@ -1132,10 +1250,20 @@ async function resolveOperations(
             verified: resolvedImg.source.verified,
           });
         }
+        let mdPhysicalVaultRoot: string | null = null;
+        if (typeof material.fields.sourceDocx === "string" && material.fields.sourceDocx.trim()) {
+          try {
+            mdPhysicalVaultRoot = await realpath(
+              new KnowledgeBase(host, knowledgeBasesRoot()).vaultRoot(project.vaultId),
+            );
+          } catch {
+            mdPhysicalVaultRoot = null;
+          }
+        }
         kbCopies.set(operation, {
           kbId: material.id,
           kbKind: "material",
-          sourceDigest: kbEntryContentDigest(material),
+          sourceDigest: await computeMaterialContentDigest(host, mdPhysicalVaultRoot, material),
           mode: "markdown",
           markdown,
           images: copyImages,
@@ -2062,12 +2190,13 @@ async function diagnoseEditFailure(input: {
       });
       continue;
     }
+    const kbCopy = operation?.op === "copy_from_kb" ? kbCopies?.get(operation) : undefined;
     const hasNewImage =
       operation?.op === "insert_image" ||
       (operation?.op === "insert" &&
         (markdownImages.get(operation)?.length ?? 0) > 0) ||
-      (operation?.op === "copy_from_kb" &&
-        (kbCopies?.get(operation)?.images.length ?? 0) > 0);
+      (kbCopy !== undefined &&
+        (kbCopy.mode === "docx" || kbCopy.images.length > 0));
     try {
       await editBidDraft({
         name,

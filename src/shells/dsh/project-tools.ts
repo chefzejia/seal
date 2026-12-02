@@ -297,7 +297,7 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             items: { type: "json" },
             required: true,
             description:
-              "编辑操作数组：replace(at, find|blank, value)、set_cell(at, value)、check(at, option, checked)、mark_pending(at, find|blank, pending)、insert_rows(at, mode: after|replace, rows)、insert(at, position: before|after, markdown，图片可用 kb:<recordId>/<relPath>)、copy_from_kb(at, position: before|after, kbId，原文复制知识库写作素材及其内嵌图片供按原样保留或局部填空标黄)、insert_image(at, image，可用项目内路径或 kb:<recordId>/<relPath>，可选 replaceText 精确清除格内或段内占位提示文字后再插图、alignment: left|center|right)、insert_toc(at, position: before|after, maxLevel?)、delete(at, allowDeleteSectionBreak?)、dismiss_hint(at, blank, reason)、dismiss_hints({ targets: [{ at, blanks? }], reason } | { from, to, reason })；可选 pending({ category, note }) 与 thirdPartyHolder。",
+              "编辑操作数组：replace(at, find|blank, value)、set_cell(at, value)、check(at, option, checked)、mark_pending(at, find|blank, pending)、insert_rows(at, mode: after|replace, rows)、insert(at, position: before|after, markdown，图片可用 kb:<recordId>/<relPath>)、copy_from_kb(at, position: before|after, kbId, mode?: auto|docx|markdown，原文复制知识库写作素材：若素材关联 sourceDocx+sourceRange 且 mode 为 auto|docx 则无损克隆原 Word 块/样式/编号/表格/图片并做版面拟合，若含不受支持复杂对象时 fail-closed 报错或显式传 mode: markdown 回退)、insert_image(at, image，可用项目内路径或 kb:<recordId>/<relPath>，可选 replaceText 精确清除格内或段内占位提示文字后再插图、alignment: left|center|right)、insert_toc(at, position: before|after, maxLevel?)、delete(at, allowDeleteSectionBreak?)、dismiss_hint(at, blank, reason)、dismiss_hints({ targets: [{ at, blanks? }], reason } | { from, to, reason })；可选 pending({ category, note }) 与 thirdPartyHolder。",
           },
         },
         output,

@@ -54,7 +54,7 @@ export const SEAL_BID_SKILL = {
   - \`{ op: "set_cell", at, value, pending?, thirdPartyHolder? }\`
   - \`{ op: "check", at, option, checked, pending? }\`
   - \`{ op: "insert_rows", at, mode: "after" | "replace", rows, pending?, thirdPartyHolder? }\`
-  - \`{ op: "copy_from_kb", at, position: "before" | "after", kbId, pending? }\`
+  - \`{ op: "copy_from_kb", at, position: "before" | "after", kbId, mode?: "auto" | "docx" | "markdown", pending? }\`（当 \`material\` 带有 \`sourceDocx\` 与 \`sourceRange\` 时，默认 \`mode: "auto"\` 自动从存档原 \`.docx\` 无损导入块、样式、编号、合并单元格表格与 PNG/JPG 图片并按目标版面自适应缩放；若源块含复杂修订/批注/OLE/VML 等不支持对象导致拒绝，先清理源文件或改传 \`mode: "markdown"\` 回退）
   - \`{ op: "mark_pending", at, find | blank, pending }\`
   - \`{ op: "insert_toc", at, position: "before" | "after", maxLevel? }\`
   - \`{ op: "insert_image", at, image, replaceText?, alignment?, pending?, thirdPartyHolder? }\`（遇到含“此处附……复印件”等占位提示文字的表格单元格或段落时，传 \`replaceText\` 精确移除该占位提示并配合 \`alignment: "center"\` 直接在原位嵌图，严禁把证件图堆在占位表外面留下空表）

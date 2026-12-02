@@ -3563,7 +3563,7 @@ function collectKbMediaHashesForFills(
   activeRangeByName: ReadonlyMap<string, SealRange>,
   activeMediaItems: readonly ActiveMediaItem[],
   inNodeSection?: (pos: number) => boolean,
-): { volume: string[]; section: string[] } {
+): { volume: string[]; section: string[]; volumeByIdx: Map<number, string>; sectionByIdx: Map<number, string> } {
   const volumeByIdx = new Map<number, string>();
   const sectionByIdx = new Map<number, string>();
   for (const fill of fills) {
@@ -3586,7 +3586,62 @@ function collectKbMediaHashesForFills(
   return {
     volume: [...volumeByIdx.values()],
     section: [...sectionByIdx.values()],
+    volumeByIdx,
+    sectionByIdx,
   };
+}
+
+function collectKbMediaHashesForCopyReceipts(
+  receipts: readonly KbCopyReceipt[],
+  volumeName: string,
+  kbId: string,
+  expectedDigest: string | undefined,
+  activeCopyRangeByName: ReadonlyMap<string, SealRange>,
+  activeMediaItems: readonly ActiveMediaItem[],
+  excludedSpans: readonly XmlSpan[],
+  inNodeSection?: (pos: number) => boolean,
+): { volumeByIdx: Map<number, string>; sectionByIdx: Map<number, string> } {
+  const volumeByIdx = new Map<number, string>();
+  const sectionByIdx = new Map<number, string>();
+  for (const receipt of receipts) {
+    if (
+      !receipt ||
+      typeof receipt !== "object" ||
+      receipt.draft !== volumeName ||
+      receipt.kbId !== kbId ||
+      receipt.status === "removed" ||
+      (expectedDigest !== undefined && receipt.sourceDigest !== expectedDigest)
+    ) {
+      continue;
+    }
+    const copyRange = activeCopyRangeByName.get(`_Seal_C_${receipt.id}`);
+    if (!copyRange) continue;
+    if (
+      isOffsetExcluded(copyRange.startXml, excludedSpans) ||
+      isOffsetExcluded(copyRange.endXml, excludedSpans)
+    ) {
+      continue;
+    }
+    for (let idx = 0; idx < activeMediaItems.length; idx++) {
+      const item = activeMediaItems[idx];
+      if (item.start >= copyRange.startXml && item.end <= copyRange.endXml) {
+        volumeByIdx.set(idx, item.hash);
+        if (!inNodeSection || inNodeSection(item.start)) {
+          sectionByIdx.set(idx, item.hash);
+        }
+      }
+    }
+  }
+  return {
+    volumeByIdx,
+    sectionByIdx,
+  };
+}
+
+function mergeMediaHashMaps(a: ReadonlyMap<number, string>, b: ReadonlyMap<number, string>): string[] {
+  const merged = new Map<number, string>(a);
+  for (const [idx, hash] of b) merged.set(idx, hash);
+  return [...merged.values()];
 }
 
 function resolveKbMediaExpectation(input: {
@@ -4227,11 +4282,21 @@ export async function checkOutlineConsistency(input: {
                     src.media === true,
                 ),
               );
-              const { volume: volumeKbHashes } = collectKbMediaHashesForFills(
+              const { volumeByIdx: fillVolByIdx } = collectKbMediaHashesForFills(
                 matchingFills,
                 snap.activeRangeByName,
                 profile.activeMediaItems,
               );
+              const { volumeByIdx: copyVolByIdx } = collectKbMediaHashesForCopyReceipts(
+                receipts,
+                volumeName,
+                item.id,
+                item.entryDigest,
+                snap.activeCopyRangeByName,
+                profile.activeMediaItems,
+                profile.excludedSpans,
+              );
+              const volumeKbHashes = mergeMediaHashMaps(fillVolByIdx, copyVolByIdx);
               const mediaOk = mediaExp.expectedKbHashes
                 ? countMissingExpectedHashes(
                     mediaExp.expectedKbHashes,
@@ -4608,6 +4673,21 @@ export async function checkOutlineConsistency(input: {
       }
     }
 
+    const activeLedgerCopyRanges = (ledger.kbCopies ?? [])
+      .filter(
+        (receipt) =>
+          receipt &&
+          typeof receipt === "object" &&
+          receipt.draft === volumeName &&
+          receipt.status !== "removed",
+      )
+      .map((receipt) => activeCopyRangeByName.get(`_Seal_C_${receipt.id}`))
+      .filter(
+        (range): range is SealRange =>
+          range !== undefined &&
+          !isOffsetExcluded(range.startXml, excludedSpans) &&
+          !isOffsetExcluded(range.endXml, excludedSpans),
+      );
     const computeSpanEnd = (
       node: OutlineNode,
       anchor: VisibleBodyParagraphInfo,
@@ -4639,6 +4719,16 @@ export async function checkOutlineConsistency(input: {
         if (
           allowUnclaimedDescendantCandidates &&
           descendantCandParas?.has(pIdx)
+        ) {
+          return false;
+        }
+        if (
+          activeLedgerCopyRanges.some(
+            (copyRange) =>
+              copyRange.startXml > anchor.start &&
+              heading.start >= copyRange.startXml &&
+              heading.start < copyRange.endXml,
+          )
         ) {
           return false;
         }
@@ -5568,13 +5658,27 @@ export async function checkOutlineConsistency(input: {
             continue;
           }
 
-          const { volume: volumeKbHashes, section: sectionKbHashes } =
+          const { volumeByIdx: fillVolByIdx, sectionByIdx: fillSecByIdx } =
             collectKbMediaHashesForFills(
               matchingFills,
               activeRangeByName,
               activeMediaItems,
               inNodeSection,
             );
+          const { volumeByIdx: copyVolByIdx, sectionByIdx: copySecByIdx } = isKbMaterial
+            ? collectKbMediaHashesForCopyReceipts(
+                ledger.kbCopies ?? [],
+                volumeName,
+                binding.ref,
+                kbDigest,
+                activeCopyRangeByName,
+                activeMediaItems,
+                profile.excludedSpans,
+                inNodeSection,
+              )
+            : { volumeByIdx: new Map<number, string>(), sectionByIdx: new Map<number, string>() };
+          const volumeKbHashes = mergeMediaHashMaps(fillVolByIdx, copyVolByIdx);
+          const sectionKbHashes = mergeMediaHashMaps(fillSecByIdx, copySecByIdx);
           if (expectedKbHashes !== undefined) {
             const missingInSection = countMissingExpectedHashes(
               expectedKbHashes,

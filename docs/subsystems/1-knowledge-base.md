@@ -57,7 +57,8 @@
 
 ## 五、写作素材（`materials/<id>.md`）
 
-- frontmatter 包括 `title`、`tags`、`source`、`files` 以及可选通用策略字段 `inclusion`、`reuseMode`、`applyWhen`；正文为 Markdown，可以引用 `files/` 中的图片。
+- frontmatter 包括 `title`、`tags`、`source`、`files`、`sourceDocx`、`sourceRange`（可选，成对出现，`sourceDocx` 指向库内 `files/.../*.docx`，`sourceRange` 形如 `p:N..t:M`）以及可选通用策略字段 `inclusion`、`reuseMode`、`applyWhen`；正文为 Markdown，可以引用 `files/` 中的图片。
+- 当素材附有有效的 `sourceDocx` 与 `sourceRange` 时，`copy_from_kb` 默认（`mode: "auto"`）直接从存档 `.docx` 无损克隆对应顶层块及样式、编号、合并表和 PNG/JPEG 图片；`deleteBatch` 会依据活跃条目的 `sourceDocx` 引用保守保留仍被引用的 `source.docx`。
 - 标记为 `adapt` 的素材供 Agent 检索与改写；标记为 `verbatim` 的素材须由 Agent 在编制草稿时经 `copy_from_kb` 原文复制并在 C17 中校验静态条款未被改写。Seal 不对素材本身做事实真实性核验，只在投标时记录复制回执与来源。
 
 ## 六、体检（按参考日期，通常为项目截标日）
@@ -66,7 +67,7 @@
 | :--- | :--- |
 | 有效期 | 早于参考日为“已过期”；参考日起 60 天内为“即将过期”；`长期` 为有效；缺省为“效期未知”（亦须提示）；非法日历日期报错。所有日期必须是合法的日历日期 |
 | 持证主体 | 企业类资料：`holder` 等于 `legalName` 为本企业；属于 `forbiddenAffiliates` 为“禁用主体”；属于 `thirdPartyHolders` 为“第三方”；缺省为“主体未知”；其他名称为“主体不符”。人员类资料按 `employer` 判断 |
-| 原件 | `files` 中的文件存在、非空；所有入库与挂载支持的图片格式（PNG/JPEG/GIF/BMP/TIFF/SVG/WMF/EMF 等）均须可解码 |
+| 原件 | `files` 中的文件存在、非空；所有入库与挂载支持的图片格式（PNG/JPEG/GIF/BMP/TIFF/SVG/WMF/EMF 等）均须可解码；`material` 若配置了 `sourceDocx` / `sourceRange`，路径、区间格式与成对约束合法且存档 `.docx` 存在非空 |
 | 关键字段 | 证照类缺 `holder`、`number` 或 `validUntil`，业绩类缺 `client`、`amount` 或 `signedOn`，均逐字段列为缺项 |
 | 未知字段 | frontmatter 中出现未定义字段时原样保留，并在体检中提示 |
 | 核实状态与签名 | 未核实的记录、主体中**每一个未核实的非空字段**（不得因部分字段已核实而掩盖其余未核实字段），以及**核实 HMAC 签名无效或内容已被外部篡改的记录与主体字段**，均须进入 `health()` 报告 |
@@ -75,7 +76,7 @@
 ## 七、多格式材料入库（`ingest`）
 
 - 面向真实世界杂乱的机构/企业资料目录，统一支持多容器确定性拆分为 `inbox/<批次>/` 入库候选与 `files/<批次>/` 资产，**原件 100% 只读、不做语义猜测、重复入库不覆盖、失败只回滚本批次新增内容**：
-  1. **Word 文档（`.docx` / `.doc`）**：`.doc` 先经宿主 LibreOffice 转换为 `.docx`；按大纲级别确定性拆分为候选，正文与表格转为 Markdown，内嵌图片一张不丢写入 `files/<批次>/`，保留从标题剥离的复用标记文字（如“直接套用”“标黄”，仅作提示）与原文位置；能在宿主默认内存上限内完成两份真实母本入库。
+  1. **Word 文档（`.docx` / `.doc`）**：`.doc` 先经宿主 LibreOffice 转换为 `.docx`；将验证后的 `.docx` 源文件无损存档至 `files/<批次>/source-N/source.docx`；按大纲级别确定性拆分为候选，正文与表格转为 Markdown，内嵌图片一张不丢写入 `files/<批次>/`，并在正文段落/未分段候选中记录 `sourceDocx` 与精确块范围 `sourceRange`（`p:N..t:M`），保留从标题剥离的复用标记文字（如“直接套用”“标黄”，仅作提示）与原文位置；能在宿主默认内存上限内完成两份真实母本入库。
   2. **PDF 文档（`.pdf`，含电子版与纯扫描件）**：经宿主提取逐页文字层并按安全上限（如每份 PDF 至多渲染 120 页，超出页数透明标注 `truncatedPages` 而不静默丢失）逐页光栅化为可挂载进 Word 的高清 PNG（150 DPI，逐张校验可解码），保留原 PDF 存档于 `files/<批次>/`；按合理页窗（如每 10 页或单份 <= 10 页合并为 1 条）生成 `inbox/<批次>/` 候选，无文字层页面显式注明疑似扫描件并列出对应 PNG 路径，供 Agent 看图摘取字段并在编标时直接把该页 PNG 挂载进 Word。
   3. **散装图片（`.png` / `.jpg` / `.jpeg` / `.gif` / `.bmp` / `.tif` / `.tiff` / `.svg` / `.wmf` / `.emf` / `.webp`）**：逐张真实验码校验（损坏或伪造字节当场报错回滚）；`.webp` 转为 Word 原生兼容的 `.png` 存入 `files/<批次>/`；每张生成 1 条视觉候选供 Agent 看图分类建档。
   4. **电子表格与纯文本（`.xlsx` / `.xls` / `.ods` / `.csv` / `.tsv` / `.txt` / `.md`）**：`.xls`/`.ods` 先经宿主转 `.xlsx`；核心层以纯 XML/ZIP 解析 `.xlsx` 与 RFC-4180 解析 `.csv`/`.tsv`，按工作表/合理行窗转为 Markdown 表格候选；`.txt`/`.md` 严格 UTF-8 解码后生成文本候选。

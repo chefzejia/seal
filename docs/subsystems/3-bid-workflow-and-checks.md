@@ -62,7 +62,7 @@
 - `requirements`：人对招标要求覆盖情况的确认。
 - `outlineConfirmation`（可选）：人对编制大纲蓝图（`outline.json`）的确认记录，含大纲内容规范摘要（`digest`）、必放/原文照搬知识库策略摘要（`mandatoryKbDigest`，无此类策略时省略）、确认时间、`vaultId`、`deadline` 与带 HMAC 签名的授权（`kind: 'outline_confirm'`）；大纲内容、必放/原文照搬条目策略或正文、关联知识库或截标日变化后自动失效。
 - `kbExclusions`（可选）：人为单个项目对某条 `inclusion: "always"` 知识库条目签发的书面“本标不用”排除授权记录（`kind: 'kb_exclude'`，绑定 `kbId`、`reason`、当前 KB 条目内容摘要 `entryDigest`、`vaultId` 与 `deadline` HMAC 签名）；条目内容/策略变化、更换知识库或修改截标日后自动失效（`stale`），伪造签名在 C15 报告。
-- `kbCopies`（可选）：由 `copy_from_kb` 写入的素材复制回执（分册名、`kbId`、复制时条目内容摘要 `sourceDigest`、Markdown/DOCX 模式与期望非空段落/单元格文本序列 `expectedUnits`、`mediaHashes`），受台账完整签名保护，供 C17 确定性核验 `verbatim` 素材是否完整落盘且静态条款未被改写。
+- `kbCopies`（可选）：由 `copy_from_kb`（支持 `mode: 'auto' | 'docx' | 'markdown'`；当素材关联 `sourceDocx` 与 `sourceRange` 时 `auto` 默认走跨 `.docx` 白名单无损导入）写入的素材复制回执（分册名、`kbId`、复制时条目内容摘要 `sourceDigest`、`markdown`/`docx` 模式与期望非空段落/单元格文本序列 `expectedUnits`、`mediaHashes`），受台账完整签名保护，供 C17 确定性核验 `verbatim` 素材是否完整落盘、静态条款未被改写及关联图片完整存在。
 - `drafts`：每个分册最近一次由 Seal 写入时的 SHA256。
 
 项目目录同时是会话工作目录，Agent 的通用文件工具也能触及其中的文件，因此：

@@ -1,6 +1,6 @@
 import { isCellEdgeBlock, resolveAddress, type AddressedElement, type AddressKind } from './addresses.js';
 import { editableText, firstVisibleRunProperties, replaceVisibleRange, visibleOffsetBefore, visibleTextPositions, wrapVisibleRange, type VisibleTextToken } from './visible-surgery.js';
-import { buildRowCopies, fillEmptyCellParagraph, type RowIdentities } from './row-copies.js';
+import { buildRowCopies, fillEmptyCellParagraph, reserveCopiedIdentities, type RowIdentities } from './row-copies.js';
 import { isEmptyViewCell, viewBlankHints } from './document-view.js';
 import { markdownBlocks } from './markdown.js';
 import { xmlAttributes } from './outline.js';
@@ -509,10 +509,29 @@ export function applyTextBatchWithMeta(
     }
   }
   const groups = new Map<string, Planned[]>();
-  const idSource = documentXml + edits.filter((edit): edit is Extract<TextBatchEdit, { op: 'insert_prepared_image' }> => edit.op === 'insert_prepared_image').map(edit => edit.drawing).join('');
-  const drawingIds = [...idSource.matchAll(/<wp:docPr\b[^>]*\bid=["'](\d+)["']/g)].map(match => Number(match[1]));
-  const anchorIds = [...idSource.matchAll(/\b(?:wp14:(?:anchorId|editId)|w14:(?:paraId|textId))=["']([0-9a-fA-F]{8})["']/g)].map(match => Number.parseInt(match[1], 16));
-  const identities = { drawing: Math.max(0, ...drawingIds) + 1, anchor: Math.max(0, ...anchorIds) + 1, usedDrawings: new Set(drawingIds), usedAnchors: new Set(anchorIds), copyReference: options.copyReference };
+  const identities: RowIdentities = {
+    drawing: 1,
+    anchor: 1,
+    usedDrawings: new Set<number>(),
+    usedAnchors: new Set<number>(),
+    names: new Set<string>(),
+    markers: new Set<number>(),
+    copyReference: options.copyReference,
+  };
+  reserveCopiedIdentities(documentXml, identities);
+  for (const edit of edits) {
+    if (edit.op === 'insert_prepared_image') {
+      reserveCopiedIdentities(edit.drawing, identities);
+    } else if (edit.op === 'insert' && edit.compiledXml) {
+      reserveCopiedIdentities(edit.compiledXml, identities);
+    }
+    if ('seal' in edit && edit.seal) {
+      identities.markers!.add(edit.seal.id);
+      identities.names!.add(edit.seal.name);
+    }
+  }
+  identities.drawing = Math.max(0, ...identities.usedDrawings) + 1;
+  identities.anchor = Math.max(0, ...identities.usedAnchors) + 1;
   for (const item of nonTocPlanned) {
     const key = `${item.start}:${item.end}`;
     const group = groups.get(key) ?? [];

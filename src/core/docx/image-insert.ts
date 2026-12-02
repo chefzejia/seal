@@ -2,20 +2,41 @@ import { escapeXml, injectHighlightYellow, xmlElements } from './xml.js';
 import { validateImageBytes } from './zip.js';
 import { CAPTION_HALF_POINTS } from './layout.js';
 
-function addChild(xml: string, root: string, child: (prefix: string) => string): string {
+export function appendXmlChild(xml: string, root: string, child: (prefix: string) => string): string {
   const close = new RegExp(`</((?:[A-Za-z_][\\w.-]*:)?${root})\\s*>`);
   const match = close.exec(xml);
-  if (!match) throw new Error(`缺少 ${root} 根元素`);
-  const prefix = match[1].includes(':') ? `${match[1].split(':')[0]}:` : '';
-  return xml.slice(0, match.index) + child(prefix) + xml.slice(match.index);
+  if (match) {
+    const prefix = match[1].includes(':') ? `${match[1].split(':')[0]}:` : '';
+    return xml.slice(0, match.index) + child(prefix) + xml.slice(match.index);
+  }
+  const empty = new RegExp(`<((?:[A-Za-z_][\\w.-]*:)?${root})\\b([^>]*?)\\/>`);
+  const emptyMatch = empty.exec(xml);
+  if (!emptyMatch) throw new Error(`缺少 ${root} 根元素`);
+  const prefix = emptyMatch[1].includes(':') ? `${emptyMatch[1].split(':')[0]}:` : '';
+  return (
+    xml.slice(0, emptyMatch.index) +
+    `<${emptyMatch[1]}${emptyMatch[2]}>${child(prefix)}</${emptyMatch[1]}>` +
+    xml.slice(emptyMatch.index + emptyMatch[0].length)
+  );
 }
 
-function addDefault(xml: string, extension: string, mime: string): string {
+export function addContentTypeDefault(xml: string, extension: string, mime: string): string {
   const has = new RegExp(`<(?:(?:[A-Za-z_][\\w.-]*):)?Default\\b(?=[^>]*\\bExtension=["']${extension}["'])`, 'i').test(xml);
-  return has ? xml : addChild(xml, 'Types', prefix => `<${prefix}Default Extension="${extension}" ContentType="${mime}"/>`);
+  return has ? xml : appendXmlChild(xml, 'Types', prefix => `<${prefix}Default Extension="${extension}" ContentType="${mime}"/>`);
+}
+
+export function addContentTypeOverride(xml: string, partName: string, mime: string): string {
+  const normalized = partName.startsWith('/') ? partName : `/${partName}`;
+  const escaped = normalized.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const has = new RegExp(`<(?:(?:[A-Za-z_][\\w.-]*):)?Override\\b(?=[^>]*\\bPartName=["']${escaped}["'])`).test(xml);
+  return has ? xml : appendXmlChild(xml, 'Types', prefix => `<${prefix}Override PartName="${normalized}" ContentType="${mime}"/>`);
 }
 
 export type ImageAlignment = 'left' | 'center' | 'right';
+
+export function pendingImageLabel(index?: number): string {
+  return `（图片待核对${index === undefined ? '' : index + 1}）`;
+}
 
 export function imageParagraph(drawing: string, label = '', pending = false, seal?: { name: string; id: number }, captioned = false, alignment: ImageAlignment = 'left'): string {
   if (alignment !== 'left' && alignment !== 'center' && alignment !== 'right') {
@@ -68,14 +89,14 @@ export async function prepareImage(parts: Map<string, Uint8Array>, documentXml: 
   const filename = `seal-image-${sequence}.${extension}`;
   const decoder = new TextDecoder('utf-8', { fatal: true }), encoder = new TextEncoder();
   let types = decoder.decode(parts.get('[Content_Types].xml')!);
-  types = addDefault(addDefault(types, extension, mime), 'rels', 'application/vnd.openxmlformats-package.relationships+xml');
+  types = addContentTypeDefault(addContentTypeDefault(types, extension, mime), 'rels', 'application/vnd.openxmlformats-package.relationships+xml');
   const relPath = 'word/_rels/document.xml.rels';
   let rels = parts.has(relPath) ? decoder.decode(parts.get(relPath)!) : '<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"></Relationships>';
   const used = new Set([...rels.matchAll(/\bId=["']([^"']+)["']/g)].map(match => match[1]));
   let relationNumber = 1;
   while (used.has(`rId${relationNumber}`)) relationNumber++;
   const relation = `rId${relationNumber}`;
-  rels = addChild(rels, 'Relationships', prefix => `<${prefix}Relationship Id="${relation}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${filename}"/>`);
+  rels = appendXmlChild(rels, 'Relationships', prefix => `<${prefix}Relationship Id="${relation}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="media/${filename}"/>`);
   const usedDrawingIds = [...documentXml.matchAll(/<wp:docPr\b[^>]*\bid=["'](\d+)["']/g)].map(match => Number(match[1]));
   const drawingId = Math.max(0, ...usedDrawingIds) + 1;
   parts.set('[Content_Types].xml', encoder.encode(types));

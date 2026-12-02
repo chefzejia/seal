@@ -45,6 +45,8 @@ interface CandidateDraft {
   location: string;
   lines: string[];
   parts: Set<string>;
+  firstBlock?: string;
+  lastBlock?: string;
 }
 
 function fileBase(path: string): string { return path.replace(/\\/g, '/').split('/').at(-1) ?? 'source.docx'; }
@@ -197,6 +199,7 @@ async function processDocxItem(
   const ensureIntro = () => active ?? (active = { title: `未分段内容 ${sourceSequence}`, tags: [], location: 'word/document.xml#body', lines: [], parts: new Set() });
   for (const [blockIndex, block] of blocks.entries()) {
     if (block.kind !== 'paragraph' && block.kind !== 'table') continue;
+    const blockAddr = `${block.kind === 'paragraph' ? 'p' : 't'}:${block.index}`;
     const heading = headingByBlock.get(blockIndex);
     if (heading) {
       const parsed = titleAndTags(heading.title);
@@ -204,6 +207,8 @@ async function processDocxItem(
       drafts.push(active);
     }
     if (!active) { active = ensureIntro(); drafts.push(active); }
+    if (!active.firstBlock) active.firstBlock = blockAddr;
+    active.lastBlock = blockAddr;
     if (block.kind === 'paragraph') {
       const text = paragraphText(block.xml).trim();
       if (text && !heading) active.lines.push(text);
@@ -218,6 +223,8 @@ async function processDocxItem(
   const persistedImage = new Map<string, { original: string; preview: string }>();
   const sourceFileRoot = ctx.host.joinPath(ctx.fileRoot, `source-${sourceSequence}`);
   await ctx.host.makeDirectory!(sourceFileRoot);
+  const sourceDocxRel = `files/${ctx.batchId}/source-${sourceSequence}/source.docx`;
+  await ctx.host.writeBytes(ctx.host.joinPath(ctx.vaultRoot, sourceDocxRel), sourceBytes);
   for (const [imageIndex, part] of imagePartNames.entries()) {
     const mime = mediaTypes.get(part)!;
     const bytes = entries.get(part)!;
@@ -257,10 +264,12 @@ async function processDocxItem(
     const id = `candidate-${crypto.randomUUID()}`;
     const location = `${draft.location}; source ${sourceSequence}`;
     const body = [...draft.lines, ...imageLinks].filter(Boolean).join('\n\n');
+    const sourceRange = draft.firstBlock && draft.lastBlock ? `${draft.firstBlock}..${draft.lastBlock}` : undefined;
     const fields = {
       title: draft.title, source: sourceName, sourceType: 'docx', location,
       tags: draft.tags, files, imageCount: String(draft.parts.size), processed: false, status: 'pending',
       sourceDigest,
+      ...(sourceRange ? { sourceDocx: sourceDocxRel, sourceRange } : {}),
     };
     await ctx.host.writeText(ctx.host.joinPath(ctx.inboxRoot, `${id}.md`), serializeEntry(fields, body));
     ctx.candidates.push({ id, title: draft.title, location, imageFiles: files, sourceType: 'docx' });

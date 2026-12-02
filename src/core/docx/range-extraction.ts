@@ -9,7 +9,7 @@ export interface ExtractionResult { base: Uint8Array; draft: Uint8Array; removed
 
 const paired = /^(w:(?:bookmark|commentRange|perm|moveFromRange|moveToRange|customXmlInsRange|customXmlDelRange|customXmlMoveFromRange|customXmlMoveToRange))(Start|End)$/;
 
-function removeOrphanMarkers(xml: string): { xml: string; removed: string[] } {
+export function removeOrphanMarkers(xml: string): { xml: string; removed: string[] } {
   const nodes = xmlElements(xml);
   const markers = nodes.flatMap(node => {
     const match = paired.exec(node.name);
@@ -28,6 +28,51 @@ function removeOrphanMarkers(xml: string): { xml: string; removed: string[] } {
     return count.Start !== 1 || count.End !== 1;
   }).sort((a, b) => b.node.start - a.node.start);
   return { xml: orphaned.reduce((result, marker) => result.slice(0, marker.node.start) + result.slice(marker.node.end), xml), removed: orphaned.map(marker => `${marker.key}:${marker.side}`) };
+}
+
+export function collectBookmarkNames(xml: string, names = new Set<string>()): Set<string> {
+  for (const element of xmlElements(xml)) {
+    if (element.name !== 'w:bookmarkStart') continue;
+    const match = /\bw:name\s*=\s*(["'])(.*?)\1/.exec(xml.slice(element.start, element.openEnd));
+    if (match) names.add(unescapeXml(match[2]));
+  }
+  return names;
+}
+
+export function renameSealBookmarksInFragment(
+  xml: string,
+  partName: string,
+  names: Set<string>,
+): { xml: string; renamed: ExtractionResult['renamedMarkers'] } {
+  const edits: Array<{ start: number; end: number; text: string }> = [];
+  const renamed: ExtractionResult['renamedMarkers'] = [];
+  const replacements = new Map<string, string>();
+  for (const element of xmlElements(xml)) {
+    if (element.name !== 'w:bookmarkStart') continue;
+    const open = xml.slice(element.start, element.openEnd), match = /\bw:name\s*=\s*(["'])(.*?)\1/.exec(open);
+    if (!match) continue;
+    const before = unescapeXml(match[2]);
+    if (!before.startsWith('_Seal_')) continue;
+    if (replacements.has(before)) throw new Error(`源文档保留书签名称重复，无法安全重命名：${before}`);
+    let index = 0, after: string;
+    do { after = `Original_${sha256Hex(JSON.stringify([partName, before, index++])).slice(0, 24)}`; } while (names.has(after));
+    names.add(after);
+    replacements.set(before, after);
+    renamed.push({ part: partName, before, after });
+    edits.push({ start: element.start, end: element.openEnd, text: open.slice(0, match.index) + `w:name=${match[1]}${after}${match[1]}` + open.slice(match.index + match[0].length) });
+  }
+  let updated = edits.length ? edits.reverse().reduce((result, edit) => result.slice(0, edit.start) + edit.text + result.slice(edit.end), xml) : xml;
+  if (replacements.size) {
+    const anchorEdits: Array<{ start: number; end: number; text: string }> = [];
+    for (const element of xmlElements(updated)) {
+      if (element.name !== 'w:hyperlink') continue;
+      const open = updated.slice(element.start, element.openEnd), match = /\bw:anchor\s*=\s*(["'])(.*?)\1/.exec(open);
+      const after = match && replacements.get(unescapeXml(match[2]));
+      if (match && after) anchorEdits.push({ start: element.start, end: element.openEnd, text: open.slice(0, match.index) + `w:anchor=${match[1]}${after}${match[1]}` + open.slice(match.index + match[0].length) });
+    }
+    if (anchorEdits.length) updated = anchorEdits.reverse().reduce((result, edit) => result.slice(0, edit.start) + edit.text + result.slice(edit.end), updated);
+  }
+  return { xml: updated, renamed };
 }
 
 function renameReservedBookmarks(parts: Map<string, Uint8Array>): ExtractionResult['renamedMarkers'] {

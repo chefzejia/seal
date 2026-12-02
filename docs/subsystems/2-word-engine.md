@@ -59,6 +59,7 @@
 | `insert_image` | 在某块之后或单元格中插入图片 | 图片必须可解码；目标单元格有文字时未传 `replaceText` 会被拒绝；传 `replaceText`（单元格或段落）可精确唯一移除该段占位文字并在其后插入独立图片段（保持其余段落、嵌套表与已有非交叉对象完整，与受保护对象交错或命中已有 `_Seal_*` 范围时拒绝）；`alignment` 支持 `left`（默认）/ `center` / `right`；按第十一节计算插入点的可用宽高并等比缩放（只缩不放），不超出所在单元格与页面；登记关系与内容类型 |
 | `mark_pending` | 把已有文字标为待定 | 用 `_Seal_P_` 范围包住目标片段并加黄色高亮，由子系统 3 登记类别与说明 |
 | `insert_toc` | 在顶层块之前或之后插入 Word/WPS 原生目录域 | 收集正文 1..`maxLevel`（默认 3）级标题（按大纲级别与标题样式），排除锚点自身“目录/Contents”标题（并将其 `<w:outlineLvl>` 设为 `9` 防止更新域自引用）；为目标标题补齐不冲突的 `_TocSeal_*` 书签，写入标准 `TOC \o "1-<maxLevel>" \h \z \u` 域与右对齐点线引导符缓存条目（内含 `PAGEREF _TocSeal_* \h` 与可选宿主渲染真实页码），并在 `word/settings.xml` 写入 `<w:updateFields w:val="true"/>`；若锚点紧邻已有目录域则幂等替换刷新；不触发自动标黄 |
+| `import_docx_blocks` | 跨 `.docx` 白名单无损块导入（供子系统 3 `copy_from_kb` 调用） | 从源 `.docx` 切片 `p:N..t:M` 顶层段落与表格；剥离段落级 `w:sectPr`、清理断端孤立标记、将源 `_Seal_*` 书签改名为 `Original_*`；对修订、批注、脚注/尾注、OLE/ActiveX/VML/Chart/SmartArt/`wp:anchor`/`mc:AlternateContent`、非 PNG/JPEG 图片与非 `http(s)/mailto` 外部链接一律 fail-closed 拒绝；闭环导入关联样式（加 `SealCopy_<hash>_` 前缀、去 `w:default`、保留标题大纲级）与列表编号（合法 `<w:abstractNum>` 在 `<w:num>` 之前），重映射全部内部标识并将绘制对象命名为 `Seal image <N>` 纳入 C16 版面拟合与审计，包入 `_Seal_C_` 范围 |
 
 - `replace`、`set_cell`、`insert_rows`、`insert` 也可以携带 `pending: { category, note }`，写入的文字直接带黄标并登记为待定项。
 - 子系统 3 可以要求把某个操作写入的文字包进一个 Seal 范围（第九节），引擎负责落位并分配不重复的书签编号。
