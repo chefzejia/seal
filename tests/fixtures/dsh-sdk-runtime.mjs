@@ -1102,6 +1102,36 @@ try {
     }, /confirmed|禁止/);
     const c17Report = await success('seal_check', { project: m37Project, draft: '商务', group: 'C17' });
     assert.ok(Array.isArray(c17Report.results.C17));
+
+    // 8. seal_typography get/save/clear and whitelist validation
+    const typoMissing = await success('seal_typography', { project: m37Project, action: 'get' });
+    assert.equal(typoMissing.kind, 'missing');
+    const typoSaved = await success('seal_typography', {
+      project: m37Project,
+      action: 'save',
+      spec: {
+        body: { eastAsiaFont: '宋体', fontSizePt: 12 },
+        image: { defaultAlignment: 'center' },
+      },
+    });
+    assert.equal(typoSaved.saved, true);
+    assert.equal(typoSaved.format, 'seal-typography-1');
+    const typoGot = await success('seal_typography', { project: m37Project, action: 'get' });
+    assert.equal(typoGot.kind, 'value');
+    assert.equal(typoGot.spec.body.eastAsiaFont, '宋体');
+    const typoStringSaved = await success('seal_typography', {
+      project: m37Project,
+      action: 'save',
+      spec: JSON.stringify({ table: { header: { fillColor: '#d9e1f2' } } }),
+    });
+    assert.equal(typoStringSaved.saved, true);
+    assert.equal(typoStringSaved.spec.table.header.fillColor, 'D9E1F2');
+    await failure('seal_typography', { project: m37Project, action: 'get', spec: {} }, /不接受 spec/);
+    await failure('seal_typography', { project: m37Project, action: 'save', spec: { unknownKey: true } }, /不支持的字段/);
+    const typoCleared = await success('seal_typography', { project: m37Project, action: 'clear' });
+    assert.equal(typoCleared.cleared, true);
+    const typoAfterClear = await success('seal_typography', { project: m37Project, action: 'get' });
+    assert.equal(typoAfterClear.kind, 'missing');
   });
   await test('plugin disposal removes its real tool and skill registrations', async () => {
     await plugin.dispose();
