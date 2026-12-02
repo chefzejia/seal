@@ -188,11 +188,12 @@ function aligned(before: Unit[], after: Unit[]): Array<[Unit | undefined, Unit |
   const anchors = linearAlignment(a, b, (left, right) => same(left, right) ? 0 : 3, 1).filter(([i, j]) => i !== undefined && j !== undefined);
   const grams = (text: string) => new Set(Array.from({ length: Math.max(text.length - 1, 1) }, (_, i) => text.slice(i, i + 2)));
   const beforeGrams = new Map(a.map(unit => [unit, grams(unit.text)])), afterGrams = new Map(b.map(unit => [unit, grams(unit.text)]));
+  const hasMedia = (unit: Unit) => unit.objects.some(obj => obj.identity.startsWith('w:drawing:') || obj.identity.startsWith('w:pict:') || obj.identity.startsWith('w:object:'));
   const replacementCost = (left: Unit, right: Unit): number => {
     if (left.kind !== right.kind) return Infinity;
     const x = beforeGrams.get(left)!, y = afterGrams.get(right)!;
     const overlap = [...x].filter(gram => y.has(gram)).length;
-    return 9 - Math.round(6 * overlap / (x.size + y.size));
+    return 9 - Math.round(6 * overlap / (x.size + y.size)) + (left.kind === 'p' && hasMedia(left) !== hasMedia(right) ? 3 : 0);
   };
   const result: Array<[Unit | undefined, Unit | undefined]> = before.slice(0, prefix).map((unit, i) => [unit, after[i]]);
   let i = 0, j = 0;

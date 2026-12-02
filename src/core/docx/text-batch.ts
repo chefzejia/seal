@@ -1,11 +1,12 @@
-import { isCellEdgeBlock, resolveAddress, type AddressKind } from './addresses.js';
+import { isCellEdgeBlock, resolveAddress, type AddressedElement, type AddressKind } from './addresses.js';
 import { editableText, firstVisibleRunProperties, replaceVisibleRange, visibleOffsetBefore, visibleTextPositions, wrapVisibleRange, type VisibleTextToken } from './visible-surgery.js';
 import { buildRowCopies, fillEmptyCellParagraph, type RowIdentities } from './row-copies.js';
 import { isEmptyViewCell, viewBlankHints } from './document-view.js';
 import { markdownBlocks } from './markdown.js';
+import { xmlAttributes } from './outline.js';
 import { assertXmlCharacters, elementChildren, escapeXml, extractFirstParagraphPr, extractFirstRunPr, injectHighlightYellow, isMergedContinuation, parseDocumentBody, parseRowCells, parseTableRows, sanitizeInsertedBodyParagraphPr, setRunHighlight, xmlElements, type TopLevelBlock } from './xml.js';
-import { rangeRelation, sealRanges } from './seal-ranges.js';
-import { captionedCellImage, imageParagraph, terminateCellBlocks } from './image-insert.js';
+import { rangeRelation, sealRanges, type SealRange } from './seal-ranges.js';
+import { captionedCellImage, imageParagraph, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
 import { layoutBox } from './layout.js';
 import { applyInsertToc, findAdjacentTocField, validateInsertTocEdit, type InsertTocEdit, type TocHeading } from './toc.js';
 
@@ -146,9 +147,171 @@ export type TextBatchEdit = (
   | { op: 'mark_fact'; at: string; span: { start: number; end: number }; seal: { name: string; id: number } }
   | { op: 'insert_rows'; at: string; mode: 'after' | 'replace'; rows: string[][]; yellow?: boolean; cellHighlights?: ReadonlyArray<string | null | undefined> }
   | { op: 'insert'; at: string; position: 'before' | 'after'; markdown: string; yellow?: boolean; compiledXml?: string; imageSeals?: Array<{ name: string; id: number } | undefined> }
-  | { op: 'insert_prepared_image'; at: string; drawing: string; imageLabel?: string; captioned?: boolean; pending?: boolean; widthTwips: number; seal?: { name: string; id: number } }
+  | { op: 'insert_prepared_image'; at: string; drawing: string; imageLabel?: string; captioned?: boolean; pending?: boolean; widthTwips: number; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } }
   | { op: 'delete'; at: string; allowDeleteSectionBreak?: boolean }
   | InsertTocEdit) & { seal?: { name: string; id: number } };
+
+const PROTECTED_INTERLEAVE_ELEMENTS = new Set([
+  'w:drawing',
+  'w:pict',
+  'w:object',
+  'w:fldChar',
+  'w:fldSimple',
+  'w:instrText',
+]);
+
+interface ResolvedImageReplaceTarget {
+  xml: string;
+  localStart: number;
+  localEnd: number;
+  matchStart: number;
+  matchEnd: number;
+  isLastCellBlock: boolean;
+  nextSiblingIsTable: boolean;
+}
+
+function cellBlockNeighbors(
+  cellXml: string,
+  targetBlockStartRel: number,
+): { isLastCellBlock: boolean; nextSiblingIsTable: boolean } {
+  const cellEls = xmlElements(cellXml);
+  const cellRoot = cellEls.findIndex(el => el.parent === null && el.name === 'w:tc');
+  const directBlocks = cellEls.filter(
+    el => el.parent === cellRoot && ['w:p', 'w:tbl', 'w:sdt', 'w:customXml'].includes(el.name),
+  );
+  const idx = directBlocks.findIndex(el => el.start === targetBlockStartRel);
+  if (idx < 0) return { isLastCellBlock: false, nextSiblingIsTable: false };
+  return {
+    isLastCellBlock: idx === directBlocks.length - 1,
+    nextSiblingIsTable: directBlocks[idx + 1]?.name === 'w:tbl',
+  };
+}
+
+function resolveImageReplaceTarget(
+  documentXml: string,
+  element: AddressedElement,
+  at: string,
+  replaceText: string,
+  ranges: readonly SealRange[],
+): ResolvedImageReplaceTarget {
+  if (typeof replaceText !== 'string' || !replaceText) {
+    throw new Error('replaceText 不能为空字符串');
+  }
+  assertXmlCharacters(replaceText);
+  if (element.kind !== 'paragraph' && element.kind !== 'cell') {
+    throw new Error('replaceText 仅支持段落或单元格地址');
+  }
+
+  let matched: (ResolvedImageReplaceTarget & { absStart: number }) | undefined;
+  if (element.kind === 'paragraph') {
+    const pText = editableText(element.xml);
+    const matchStart = pText.indexOf(replaceText);
+    if (matchStart < 0 || pText.indexOf(replaceText, matchStart + 1) >= 0) {
+      throw new Error(`replaceText 在目标段落中${matchStart < 0 ? '不存在' : '不唯一'}：${at}`);
+    }
+    const cellPrefix = /^(.*\/c:\d+)\/p:\d+$/.exec(at)?.[1];
+    const neighbors = cellPrefix
+      ? (() => {
+          const parentCell = resolveAddress(documentXml, cellPrefix);
+          return cellBlockNeighbors(parentCell.xml, element.start - parentCell.start);
+        })()
+      : { isLastCellBlock: false, nextSiblingIsTable: false };
+    matched = {
+      xml: element.xml,
+      localStart: 0,
+      localEnd: element.xml.length,
+      absStart: element.start,
+      matchStart,
+      matchEnd: matchStart + replaceText.length,
+      ...neighbors,
+    };
+  } else {
+    const cellEls = xmlElements(element.xml);
+    const cellRoot = cellEls.findIndex(el => el.parent === null && el.name === 'w:tc');
+    const directBlocks = cellEls.filter(
+      el => el.parent === cellRoot && ['w:p', 'w:tbl', 'w:sdt', 'w:customXml'].includes(el.name),
+    );
+    const hits: Array<ResolvedImageReplaceTarget & { absStart: number }> = [];
+    for (let idx = 0; idx < directBlocks.length; idx++) {
+      const block = directBlocks[idx];
+      if (block.name !== 'w:p') continue;
+      const pXml = element.xml.slice(block.start, block.end);
+      const pText = editableText(pXml);
+      const matchStart = pText.indexOf(replaceText);
+      if (matchStart < 0) continue;
+      if (pText.indexOf(replaceText, matchStart + 1) >= 0) {
+        throw new Error(`replaceText 在目标单元格中不唯一，请改传具体段落地址或更完整的替换片段：${at}`);
+      }
+      hits.push({
+        xml: pXml,
+        localStart: block.start,
+        localEnd: block.end,
+        absStart: element.start + block.start,
+        matchStart,
+        matchEnd: matchStart + replaceText.length,
+        isLastCellBlock: idx === directBlocks.length - 1,
+        nextSiblingIsTable: directBlocks[idx + 1]?.name === 'w:tbl',
+      });
+    }
+    if (hits.length === 0) {
+      throw new Error(`replaceText 在目标单元格的单个段落中不存在；不支持跨段落或嵌套表替换，请定位到具体段落或单元格：${at}`);
+    }
+    if (hits.length > 1) {
+      throw new Error(`replaceText 在目标单元格中不唯一，请改传具体段落地址或更完整的替换片段：${at}`);
+    }
+    matched = hits[0];
+  }
+
+  const tokens = visibleTextPositions(matched.xml);
+  const affected = tokens.filter(token => token.start < matched.matchEnd && token.end > matched.matchStart);
+  if (!affected.length) throw new Error('replaceText 未命中有效可见文字范围');
+  const spanStart = affected[0].element.start;
+  const spanEnd = affected[affected.length - 1].element.end;
+  const affectedTokenStarts = new Set(affected.map(token => token.element.start));
+  const pEls = xmlElements(matched.xml);
+  let fldDepth = 0;
+  for (const el of pEls) {
+    if (el.name === 'w:fldChar') {
+      const fldType = xmlAttributes(matched.xml, el).get('w:fldCharType');
+      if (fldType === 'begin') fldDepth++;
+      else if (fldType === 'end') fldDepth = Math.max(0, fldDepth - 1);
+    }
+    if (el.start >= spanStart && el.start < spanEnd && PROTECTED_INTERLEAVE_ELEMENTS.has(el.name)) {
+      throw new Error('replaceText 范围与段落内已有图片、对象或域交错，不能直接替换');
+    }
+    if (affectedTokenStarts.has(el.start)) {
+      if (fldDepth > 0) {
+        throw new Error('replaceText 命中了 Word 域内部文字，不能直接替换');
+      }
+      let parent = el.parent;
+      while (parent !== null) {
+        if (pEls[parent].name === 'w:fldSimple') {
+          throw new Error('replaceText 命中了 Word 域内部文字，不能直接替换');
+        }
+        parent = pEls[parent].parent;
+      }
+    }
+  }
+
+  const absOffset = visibleOffsetBefore(documentXml, matched.absStart);
+  const visStart = absOffset + matched.matchStart;
+  const visEnd = absOffset + matched.matchEnd;
+  for (const range of ranges) {
+    if (rangeRelation(range, visStart, visEnd) !== 'disjoint') {
+      throw new Error('replaceText 命中了已有 Seal 范围，不能直接替换为图片；请先清空或调整该范围后再插图');
+    }
+  }
+
+  return {
+    xml: matched.xml,
+    localStart: matched.localStart,
+    localEnd: matched.localEnd,
+    matchStart: matched.matchStart,
+    matchEnd: matched.matchEnd,
+    isLastCellBlock: matched.isLastCellBlock,
+    nextSiblingIsTable: matched.nextSiblingIsTable,
+  };
+}
 
 export interface AppliedTocEffect {
   originalAt: string;
@@ -201,6 +364,7 @@ export function applyTextBatchWithMeta(
   const nonTocPlanned: Planned[] = [];
   const tocEdits: Array<{ index: number; edit: { op: 'insert_toc'; at: string; position: 'before' | 'after'; maxLevel: 1 | 2 | 3 } }> = [];
   const deletedAddresses = new Set<string>();
+  const imageReplaceTargets = new Map<number, ResolvedImageReplaceTarget>();
 
   for (const [index, requested] of edits.entries()) {
     try {
@@ -236,7 +400,24 @@ export function applyTextBatchWithMeta(
       }
       if (requested.op === 'insert_prepared_image') {
         if (!['paragraph', 'table', 'cell'].includes(element.kind)) throw new Error('图片位置无效');
-        if (element.kind === 'cell' && editableText(element.xml)) throw new Error('图片目标单元格已有文字');
+        if (requested.alignment !== undefined && !['left', 'center', 'right'].includes(requested.alignment)) {
+          throw new Error('图片对齐方式必须为 left、center 或 right');
+        }
+        let replaceTarget: ResolvedImageReplaceTarget | undefined;
+        if (requested.replaceText !== undefined) {
+          replaceTarget = resolveImageReplaceTarget(documentXml, element, requested.at, requested.replaceText, ranges);
+          imageReplaceTargets.set(index, replaceTarget);
+        } else if (element.kind === 'cell' && editableText(element.xml)) {
+          throw new Error('图片目标单元格已有文字；如需替换单元格中的占位提示文字，请传入精确的 replaceText 参数（或改传空单元格/具体段落地址）');
+        }
+        const insertBoundaryXml = replaceTarget
+          ? element.start + replaceTarget.localEnd
+          : element.kind === 'cell' && element.xml.endsWith('</w:tc>')
+            ? element.end - '</w:tc>'.length
+            : element.end;
+        if (ranges.some(range => range.startXml < insertBoundaryXml && insertBoundaryXml < range.endXml)) {
+          throw new Error('图片不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
+        }
         nonTocPlanned.push({ ...element, index, edit: requested, textStart: 0, textEnd: 0 });
         continue;
       }
@@ -353,15 +534,40 @@ export function applyTextBatchWithMeta(
           xml = '';
         } else if (item.edit.op === 'insert_prepared_image') {
           const atomic = !!item.edit.imageLabel || item.edit.captioned;
-          const picture = imageParagraph(item.edit.drawing, item.edit.imageLabel, item.edit.pending, item.edit.seal, atomic);
+          const alignment = item.edit.alignment ?? 'left';
+          const picture = imageParagraph(item.edit.drawing, item.edit.imageLabel, item.edit.pending, item.edit.seal, atomic, alignment);
           let paragraph = atomic && item.edit.at.includes('/c:') ? captionedCellImage(picture, item.edit.widthTwips) : picture;
-          if (atomic && (item.kind === 'cell' || isCellEdgeBlock(documentXml, item.edit.at, 'last'))) paragraph = terminateCellBlocks(paragraph);
-          if (item.kind !== 'cell') {
-            insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${paragraph}</w:body></w:document>`).blocks);
-            xml += paragraph;
-          } else if (/<\/w:tc>$/.test(xml)) xml = xml.replace(/<\/w:tc>$/, `${paragraph}</w:tc>`);
-          else if (/^<w:tc\b[^>]*\/>$/.test(xml)) xml = xml.replace(/\/>$/, `>${paragraph}</w:tc>`);
-          else throw new Error('无法插入图片到该单元格');
+          const replaceTarget = imageReplaceTargets.get(item.index);
+          if (replaceTarget) {
+            const updatedPara = replaceVisibleRange(
+              replaceTarget.xml,
+              replaceTarget.matchStart,
+              replaceTarget.matchEnd,
+              '',
+              false,
+              '',
+              new Set(ranges.map(range => range.bookmarkId)),
+            );
+            const needCellTerminator =
+              item.kind === 'cell'
+                ? replaceTarget.isLastCellBlock || replaceTarget.nextSiblingIsTable
+                : isCellEdgeBlock(documentXml, item.edit.at, 'last') || replaceTarget.nextSiblingIsTable;
+            if (atomic && needCellTerminator) paragraph = terminateCellBlocks(paragraph);
+            if (item.kind === 'paragraph') {
+              insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${paragraph}</w:body></w:document>`).blocks);
+              xml = updatedPara + paragraph;
+            } else {
+              xml = xml.slice(0, replaceTarget.localStart) + updatedPara + paragraph + xml.slice(replaceTarget.localEnd);
+            }
+          } else {
+            if (atomic && (item.kind === 'cell' || isCellEdgeBlock(documentXml, item.edit.at, 'last'))) paragraph = terminateCellBlocks(paragraph);
+            if (item.kind !== 'cell') {
+              insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${paragraph}</w:body></w:document>`).blocks);
+              xml += paragraph;
+            } else if (/<\/w:tc>$/.test(xml)) xml = xml.replace(/<\/w:tc>$/, `${paragraph}</w:tc>`);
+            else if (/^<w:tc\b[^>]*\/>$/.test(xml)) xml = xml.replace(/\/>$/, `>${paragraph}</w:tc>`);
+            else throw new Error('无法插入图片到该单元格');
+          }
         } else if (item.edit.op === 'insert') {
           const point = item.edit.position === 'before' ? item.start : item.end;
           const content = item.edit.compiledXml ?? markdownBlocks(item.edit.markdown, { paragraphProperties: sanitizeInsertedBodyParagraphPr(extractFirstParagraphPr(item.xml)), headingStyles: options.headingStyles, yellow: item.edit.yellow, widthTwips: layoutBox(documentXml, point).width / 635 }).xml;
@@ -509,7 +715,12 @@ export function applyTextBatchWithMeta(
 
   const tocEffects: AppliedTocEffect[] = [];
   const nonTocInsertedAddresses = new Map<number, string[]>();
-  if (tocEdits.length > 0) {
+  const hasTopLevelInserts = nonTocPlanned.some(
+    item =>
+      (item.edit.op === 'insert' || (item.edit.op === 'insert_prepared_image' && item.kind !== 'cell')) &&
+      /^[pt]:\d+$/.test(item.edit.at),
+  );
+  if (tocEdits.length > 0 || hasTopLevelInserts) {
     const mapTopLevelAddressAfterNonToc = (at: string): string => {
       const match = /^([pt]):(\d+)$/.exec(at)!;
       const kindChar = match[1];
@@ -552,7 +763,8 @@ export function applyTextBatchWithMeta(
       }
     }
 
-    for (const tocItem of tocEdits) {
+    if (tocEdits.length > 0) {
+      for (const tocItem of tocEdits) {
       try {
         const mappedBeforeToc = mapTopLevelAddressAfterNonToc(tocItem.edit.at);
         let currentAt = mappedBeforeToc;
@@ -624,6 +836,7 @@ export function applyTextBatchWithMeta(
       } catch (error) {
         throw operationError(tocItem.index, error);
       }
+    }
     }
   }
 

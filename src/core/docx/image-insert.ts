@@ -15,7 +15,12 @@ function addDefault(xml: string, extension: string, mime: string): string {
   return has ? xml : addChild(xml, 'Types', prefix => `<${prefix}Default Extension="${extension}" ContentType="${mime}"/>`);
 }
 
-export function imageParagraph(drawing: string, label = '', pending = false, seal?: { name: string; id: number }, captioned = false): string {
+export type ImageAlignment = 'left' | 'center' | 'right';
+
+export function imageParagraph(drawing: string, label = '', pending = false, seal?: { name: string; id: number }, captioned = false, alignment: ImageAlignment = 'left'): string {
+  if (alignment !== 'left' && alignment !== 'center' && alignment !== 'right') {
+    throw new Error('图片对齐方式必须为 left、center 或 right');
+  }
   const captionProperties = captioned ? `<w:rPr><w:sz w:val="${CAPTION_HALF_POINTS}"/><w:szCs w:val="${CAPTION_HALF_POINTS}"/></w:rPr>` : '';
   const labelProperties = pending ? injectHighlightYellow(captionProperties) : captionProperties;
   const labelRun = label ? `<w:r>${labelProperties}<w:t xml:space="preserve">${escapeXml(label)}</w:t></w:r>` : '';
@@ -23,7 +28,7 @@ export function imageParagraph(drawing: string, label = '', pending = false, sea
   const marked = seal ? `<w:bookmarkStart w:id="${seal.id}" w:name="${seal.name}"/>${contents}<w:bookmarkEnd w:id="${seal.id}"/>` : contents;
   const pagination = '<w:keepNext w:val="0"/><w:keepLines/><w:pageBreakBefore w:val="0"/><w:snapToGrid w:val="0"/>';
   const indent = ['left', 'right', 'start', 'end', 'firstLine', 'hanging', 'leftChars', 'rightChars', 'startChars', 'endChars', 'firstLineChars', 'hangingChars'].map(name => ` w:${name}="0"`).join('');
-  return `<w:p><w:pPr>${pagination}<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind${indent}/><w:jc w:val="left"/></w:pPr>${marked}</w:p>`;
+  return `<w:p><w:pPr>${pagination}<w:spacing w:before="0" w:after="0" w:line="240" w:lineRule="auto"/><w:ind${indent}/><w:jc w:val="${alignment}"/></w:pPr>${marked}</w:p>`;
 }
 
 export function captionedCellImage(paragraph: string, widthTwips: number): string {

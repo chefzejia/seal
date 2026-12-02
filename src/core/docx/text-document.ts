@@ -5,7 +5,7 @@ import { applyTextBatch, applyTextBatchWithMeta, type AppliedTocEffect, type Tex
 import { ensureUpdateFieldsSetting, hasCustomPageNumbering, patchTocPageNumbers, resolveTocPageNumbers } from './toc.js';
 import { writeZip } from './zip.js';
 import { headingStyles, xmlAttributes } from './outline.js';
-import { imageParagraph, prepareImage, startCellBlocks, terminateCellBlocks } from './image-insert.js';
+import { imageParagraph, prepareImage, startCellBlocks, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
 import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from './markdown.js';
 import { fitImageLayout, layoutBox } from './layout.js';
 import { isCellEdgeBlock, resolveAddress } from './addresses.js';
@@ -15,7 +15,7 @@ import { remapCopiedIdentities, reserveCopiedIdentities, type RowIdentities } fr
 
 export type DocumentEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'insert' }> |
   (Extract<TextBatchEdit, { op: 'insert' }> & { images?: Uint8Array[]; pendingImages?: boolean; imageSeals?: Array<{ name: string; id: number } | undefined>; imageCaptions?: Array<string | undefined>; markdownLiterals?: ReadonlyMap<string, string> }) |
-  { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; seal?: { name: string; id: number } };
+  { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } };
 
 export function pendingImageLabel(index?: number): string {
   return `（图片待核对${index === undefined ? '' : index + 1}）`;
@@ -36,12 +36,23 @@ export async function editTextDocumentWithMeta(
   for (const edit of edits) {
     if (edit.op === 'insert_image') {
       const target = resolveAddress(document, edit.at);
-      if (!['paragraph', 'table', 'cell'].includes(target.kind)) throw new Error('图片位置必须是段落、表格或空单元格');
+      if (!['paragraph', 'table', 'cell'].includes(target.kind)) throw new Error('图片位置必须是段落、表格或单元格');
       const position = target.kind === 'cell' ? target.start + 1 : target.end;
       const options = { caption: edit.imageLabel, stylesXml, paragraph: false };
       const drawing = await prepareImage(parts, document + drawings.join(''), edit.image);
       drawings.push(drawing);
-      prepared.push({ op: 'insert_prepared_image', at: edit.at, drawing, imageLabel: edit.imageLabel, captioned: edit.captioned, pending: edit.pending, seal: edit.seal, widthTwips: layoutBox(document, position, options).width / 635 });
+      prepared.push({
+        op: 'insert_prepared_image',
+        at: edit.at,
+        drawing,
+        imageLabel: edit.imageLabel,
+        captioned: edit.captioned,
+        pending: edit.pending,
+        ...(edit.alignment !== undefined ? { alignment: edit.alignment } : {}),
+        ...(edit.replaceText !== undefined ? { replaceText: edit.replaceText } : {}),
+        seal: edit.seal,
+        widthTwips: layoutBox(document, position, options).width / 635,
+      });
     } else if (edit.op === 'insert') {
       const parsed = markdownImageTokens(edit.markdown);
       if (parsed.images.length !== (edit.images?.length ?? 0)) throw new Error('Markdown 图片文件未完整提供');

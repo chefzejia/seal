@@ -7,7 +7,7 @@ import { bodyViewNodes } from '../docx/document-view.js';
 import { validatePackageStructure } from '../docx/package-structure.js';
 import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from '../docx/markdown.js';
 import { layoutBox } from '../docx/layout.js';
-import { startCellBlocks, terminateCellBlocks } from '../docx/image-insert.js';
+import { startCellBlocks, terminateCellBlocks, type ImageAlignment } from '../docx/image-insert.js';
 import { extractFirstRunPr, isMergedContinuation, parseDocumentBody, parseRowCells, xmlElements } from '../docx/xml.js';
 import { editTextDocument, editTextDocumentWithMeta, pendingImageLabel, type DocumentEdit } from '../docx/text-document.js';
 import { cellStyleSource, resolveCheckTarget, resolveTextTarget, type AppliedTocEffect, type TextBatchEdit } from '../docx/text-batch.js';
@@ -22,7 +22,7 @@ async function documentXml(bytes: Uint8Array): Promise<string> {
 }
 
 type PublicTextEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'mark_fact' }>;
-type WordAgentEdit = (PublicTextEdit | { op: 'insert_image'; at: string; image: string }) & { pending?: { category: PendingCategory; note: string }; thirdPartyHolder?: string };
+type WordAgentEdit = (PublicTextEdit | { op: 'insert_image'; at: string; image: string; replaceText?: string; alignment?: ImageAlignment }) & { pending?: { category: PendingCategory; note: string }; thirdPartyHolder?: string };
 export type DismissHintsEdit =
   | { op: 'dismiss_hints'; targets: Array<{ at: string; blanks?: number[] }>; reason: string }
   | { op: 'dismiss_hints'; from: string; to: string; reason: string };
@@ -831,7 +831,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
   }
   for (const operation of operations) {
     if (!operation || typeof operation !== 'object' || !['replace', 'set_cell', 'check', 'mark_pending', 'delete', 'insert_rows', 'insert', 'insert_image', 'insert_toc'].includes(operation.op) || typeof operation.at !== 'string') throw new Error('编辑操作无效或尚不支持');
-    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown'], insert_image: ['image'], insert_toc: ['position', 'maxLevel'] };
+    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown'], insert_image: ['image', 'replaceText', 'alignment'], insert_toc: ['position', 'maxLevel'] };
     if (Object.keys(operation).some(key => !['op', 'at', 'pending', 'thirdPartyHolder', ...fields[operation.op]].includes(key))) throw new Error('编辑操作包含不支持的参数');
     if (operation.op === 'insert_toc') {
       const validatedToc = validateInsertTocEdit(xml, operation);
@@ -882,6 +882,12 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     if (operation.op === 'insert_image') {
       const image = input.images.get(operation);
       if (!image) throw new Error('缺少图片数据');
+      if (operation.replaceText !== undefined && (typeof operation.replaceText !== 'string' || !operation.replaceText)) {
+        throw new Error('replaceText 必须为非空字符串');
+      }
+      if (operation.alignment !== undefined && operation.alignment !== 'left' && operation.alignment !== 'center' && operation.alignment !== 'right') {
+        throw new Error('alignment 必须为 left、center 或 right');
+      }
       if (mediaFact && ranges.some(range => range.startXml < element.end && element.end < range.endXml)) throw new Error('证据不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
       if (reasons.length) inserted.set(operation, reasons);
       const holder = fact?.sources.find(source => source.media)?.thirdPartyHolder;
@@ -893,6 +899,9 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       if (label && isCellEdgeBlock(xml, operation.at, 'last')) block = terminateCellBlocks(block);
       insertionBlocks.set(operation, parseDocumentBody(`<w:document><w:body>${block}</w:body></w:document>`).blocks);
       let imageSeal: { name: string; id: number } | undefined;
+      if (isPending && !mediaFact && ranges.some(range => range.startXml < element.end && element.end < range.endXml)) {
+        throw new Error('待定图片不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
+      }
       if (mediaFact && fact) {
         if (isPending) {
           const item = newPending(reasons, Array(visible.length).fill(null));
@@ -903,6 +912,10 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           imageSeal = newFactSeal(operation, input.operations.indexOf(operation));
           addFactFill(operation, fact, imageSeal.name.slice('_Seal_F_'.length), 'fact', visible);
         }
+      } else if (isPending) {
+        const item = newPending(reasons, Array(visible.length).fill(null));
+        imageSeal = item.seal;
+        imagePending.add(operation);
       }
       if (!mediaFact && visible.length > 0) {
         const pos = visibleOffsetBefore(xml, element.end);
@@ -920,7 +933,17 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           }
         }
       }
-      pushPrepared(operation, { op: 'insert_image', at: operation.at, image, imageLabel: label, captioned: !!caption, pending: isPending, seal: imageSeal });
+      pushPrepared(operation, {
+        op: 'insert_image',
+        at: operation.at,
+        image,
+        imageLabel: label,
+        captioned: !!caption,
+        pending: isPending,
+        ...(operation.alignment !== undefined ? { alignment: operation.alignment } : {}),
+        ...(operation.replaceText !== undefined ? { replaceText: operation.replaceText } : {}),
+        seal: imageSeal,
+      });
       continue;
     }
     if (operation.op === 'insert') {
@@ -1213,7 +1236,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
   };
   const insertedNodes = (operation: Extract<WordAgentEdit, { op: 'insert' | 'insert_image' }>) => {
     const prepIdx = preparedIndexByOp.get(operation);
-    if (tocEffects.length > 0 && prepIdx !== undefined && nonTocInsertedAddresses.has(prepIdx)) {
+    if (prepIdx !== undefined && nonTocInsertedAddresses.has(prepIdx)) {
       const addrs = nonTocInsertedAddresses.get(prepIdx)!;
       const byAddr = new Map(outputBody.map(node => [node.address, node]));
       const nodes = addrs.map(addr => byAddr.get(addr)).filter((node): node is NonNullable<typeof node> => node !== undefined);
