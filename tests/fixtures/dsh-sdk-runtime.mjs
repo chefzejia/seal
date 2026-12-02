@@ -49,7 +49,7 @@ const original = fs.readFileSync(source);
 const project = path.join(sandbox, 'explicit-project');
 const agentProject = path.join(sandbox, 'agent-project');
 const signal = new AbortController().signal;
-const expectedSealTools = ['seal_check', 'seal_doc_edit', 'seal_doc_extract', 'seal_doc_read', 'seal_kb_get', 'seal_kb_ingest', 'seal_kb_save', 'seal_kb_search', 'seal_outline', 'seal_requirements'];
+const expectedSealTools = ['seal_check', 'seal_doc_edit', 'seal_doc_extract', 'seal_doc_read', 'seal_kb_get', 'seal_kb_ingest', 'seal_kb_save', 'seal_kb_search', 'seal_outline', 'seal_requirements', 'seal_typography'];
 const expectedTools = [...expectedSealTools, 'skill'].sort();
 const invoke = async (name, args, agent) => {
   const id = `seal-sdk-${randomUUID()}`;

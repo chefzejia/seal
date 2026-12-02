@@ -24,6 +24,7 @@
 | `seal_kb_ingest` | `files`（母本路径） | 入库批次、候选数与图片数 | 原件只读 |
 | `seal_requirements` | `action`（`save` / `patch` / `list`）、`items` | 校验结果，引文不符的逐条列出 | — |
 | `seal_outline` | `action`（`get` / `save` / `patch`）、`volumes`、`nodes`、`upsertNodes`、`removeNodeIds`、`updateVolumes` | 当前编制大纲、确认状态、统计摘要与项目 `materials/` 可用材料清单 | 不能写入确认/授权字段 |
+| `seal_typography` | `action`（`get` / `save` / `clear`）、`spec`（`save` 必填） | 当前或已保存的排版规范与摘要 | 仅作用于新增 Markdown 与新插图片 |
 
 - 工具描述遵循 `tool-design.md`：说明工具做什么、返回什么；参数规则写在参数上；输出有界，截断时说明如何继续；错误信息给出可执行的修改方式。
 - 项目根目录取当前会话的工作目录：插件 `inject` 声明 `workingDirectory`，工具在执行时调用 `ctx.workingDirectory.ensure(exec.agent, exec.signal)` 取得（与宿主 `@deepseek-ai/dsh-tool-bash` 的做法相同，Brain 已于 2026-11-16 在 DSH 0.2.2-rc.3 源码中核实）。`exec.agent` 缺失时（如程序化调用），工具要求显式的 `project` 参数。所有写入路径必须位于项目目录或知识库目录内；招标文件原件只读。
@@ -58,7 +59,7 @@
 
 ### 4.2 会话右栏 `Seal`（`sidebarRight`）
 
-1. **顶部**：项目名、知识库、截标日、定稿就绪状态；“导出终稿”按钮（闸门未通过时不可用并说明原因）；“下载草稿”；项目处于待确认大纲态且尚未出稿时顶部突出展示大纲确认引导条。
+1. **顶部**：项目名、知识库、截标日、定稿就绪状态；“导出终稿”按钮（闸门未通过时不可用并说明原因）；“下载草稿”；项目处于待确认大纲态且尚未出稿时顶部突出展示大纲确认引导条；当项目存在 `typography.json`（或配置异常）时，在标签栏上方展示可折叠的排版规范状态卡与「清除排版规范」入口。
 2. **大纲快览标签页**：展示当前大纲状态（未生成 / 待确认 / 已确认 / 已变更需重审）、章节数、待补材料数与未覆盖必答要求数，提供紧凑章节浏览、一键跳转「全宽编辑大纲」与内联「确认大纲并开始生成标书」（直接向当前会话发送阶段二指令）。
 3. **审阅清单**：按检查类别分组（待拍板、待核对、原文改动、内容丢失、未处理空白、Agent 跳过的空白、证据、主体、日期、金额、要求缺口、大纲一致 C17）。每项显示位置、原文片段、当前内容与原因，并提供：确认（可批量）、修改（作为人的编辑写入草稿）、接受改动、过目、标记已覆盖、打开大纲编辑（C17）、交给 AI（把位置与要求发到左侧对话）。原文改动中的 `bracketText`（只改写了括号段）单列一组，可以批量接受；同一位置的待定项与原文改动合并显示，可以一次处理。
 4. **页面预览**：渲染后的页面图片；点击审阅项尽量定位到所在页。
@@ -66,7 +67,7 @@
 
 ## 五、CLI（`src/shells/cli`）
 
-- 命令与 Agent 工具一一对应：`project init`（支持 `--workflow-mode <outline_first|direct>`）、`read`、`extract`、`edit`、`check`、`kb search|get|save|ingest`、`requirements`、`outline`（`get|save|patch`），输出与工具一致。
+- 命令与 Agent 工具一一对应：`project init`（支持 `--workflow-mode <outline_first|direct>`）、`read`、`extract`、`edit`、`check`、`kb search|get|save|ingest`、`requirements`、`outline`（`get|save|patch`）、`typography`（`get|save|clear`），输出与工具一致。
 - 不提供确认、确认大纲、接受、核实、定稿命令。测试需要模拟人工操作时，直接调用 `src/core` 的函数。
 
 ## 六、验收环境

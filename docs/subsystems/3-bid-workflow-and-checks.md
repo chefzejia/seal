@@ -10,6 +10,7 @@
   tender/                 招标文件副本（含 .doc 转出的 .docx）
   materials/              用户补充的项目材料（报价单、产品资料、大纲页补传的扫描件及 PDF 自动渲染页等）
   outline.json            编制大纲蓝图（单源真源，人与 AI 共编，格式 seal-outline-1，可选）
+  typography.json         项目排版规范（可选，格式 seal-typography-1，仅作用于新增 Markdown 与插图）
   draft/<分册>.base.docx   复制时的基准稿（只读）
   draft/<分册>.docx        工作稿
   ledger.json             台账
@@ -131,7 +132,7 @@
    - 调用 `seal_outline(action="save")` 提交结构化编制大纲草案（标明分册、固定格式 `template` 与 `tenderSource.ranges`、自拟章节 `authored` 与关联 `requirementIds`、证明材料 `attachment` 与已匹配 KB 记录或 `materialMissing: true`）；
    - 向人汇报大纲结构、评分项覆盖与待补材料清单，提示在右侧栏或全宽大纲编辑器修改、补传材料并点击「确认大纲并开始生成标书」；**在人确认前严禁提取分册或编辑草稿**。收到人在对话中的大纲修订意见时，用 `seal_outline(action="patch" | "save")` 协同更新。
 2. **阶段二 · 按确认大纲编制草稿（`direct` 模式直接从本阶段开始）**：
-   - 若存在 `outline.json`，先调用 `seal_outline(action="get")` 读入最新人工确认版大纲（包含增删改后的章节、每节 `note` 批注、绑定的 KB 记录与用户上传的 `materials/` 及 `renderedPages`）；
+   - 若存在 `outline.json`，先调用 `seal_outline(action="get")` 读入最新人工确认版大纲（包含增删改后的章节、每节 `note` 批注、绑定的 KB 记录与用户上传的 `materials/` 及 `renderedPages`）；若招标文件明确约定了自拟正文、标题、表格与插图排版要求，在编排新增内容前调用 `seal_typography(action="save", spec={...})` 保存项目排版规范（仅作用于新增 Markdown 与插图，不改动原模板与 `verbatim` 复制块）；
    - **复制格式文件**：按确认分册与 `ranges` 调用 `seal_doc_extract` 建立分册；
    - **填写格式文件**：逐个处理疑似空白，企业主体与证照事实优先用引用；普通内容由 AI 直接高质量填充（不无故标黄），仅对报价、工期交期、质保、实质性偏离、签署日期与真实资料缺口等极少数敏感项声明待定；确认无需填写的提示，写明理由后跳过；
    - **撰写自拟章节**：严格覆盖已确认大纲中全部 `included: true` 章节与单节 `note` 要求，结合评分项与素材整合生成完整正式正文（默认白底，局部极少数待拍板数值用 `mark_pending`），不编造资质、业绩与数据；

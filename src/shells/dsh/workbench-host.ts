@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { randomUUID } from "node:crypto";
 import type { HostPort } from "../../core/host.js";
 import {
+  clearTypographyFile,
   readProjectSnapshot,
   runProject,
   runProjectUnlocked,
@@ -410,6 +411,7 @@ export class WorkbenchHost {
       statTag("project", path.join(root, "seal-project.json")),
       statTag("ledger", path.join(root, "ledger.json")),
       statTag("outline", path.join(root, "outline.json")),
+      statTag("typography", path.join(root, "typography.json")),
       statTag("requirements", path.join(root, "requirements.json")),
       statTag("binding", path.join(root, "ui-binding.json")),
       statTag("export", path.join(root, "final", "export.json")),
@@ -693,6 +695,7 @@ export class WorkbenchHost {
         counts: snapshot.counts,
         blockingCounts: snapshot.blockingCounts,
         outlineSummary: outlineSummaryFor(snapshot),
+        typography: snapshot.typography,
         groups: reviewPage(
           items,
           input.pages as Record<string, number> | undefined,
@@ -1901,6 +1904,24 @@ export class WorkbenchHost {
     });
   }
 
+  async typographyClear(input: Record<string, unknown>) {
+    const id = identifier(input.projectId);
+    const root = await this.projectRoot(id);
+    const expectedRevision = required(
+      input.expectedRevision ?? input.revision,
+      "修订版本",
+    );
+    return serializedProject(root, async () => {
+      const snapshot = await readProjectSnapshot(this.host, root);
+      if (snapshot.revision !== expectedRevision) {
+        throw new Error(
+          "版本冲突：项目排版规范、草稿或资料已变化。请刷新后再试。",
+        );
+      }
+      return await clearTypographyFile(this.host, root, snapshot.project);
+    });
+  }
+
   async outlineExcludeKb(input: Record<string, unknown>) {
     const forbidden = [
       "signature",
@@ -2519,6 +2540,7 @@ export function registerWorkbenchRoutes(
           outline_exclude_kb: (input) => service.outlineExcludeKb(input),
           outline_restore_kb: (input) => service.outlineRestoreKb(input),
           outline_confirm: (input) => service.outlineConfirm(input),
+          typography_clear: (input) => service.typographyClear(input),
         };
         if (!handlers[operation]) throw new Error("操作不存在");
         return json(await handlers[operation](body));

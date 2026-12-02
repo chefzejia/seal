@@ -10,6 +10,7 @@ import { layoutBox } from '../docx/layout.js';
 import { startCellBlocks, terminateCellBlocks, type ImageAlignment } from '../docx/image-insert.js';
 import { extractFirstRunPr, isMergedContinuation, parseDocumentBody, parseRowCells, xmlElements } from '../docx/xml.js';
 import { editTextDocument, editTextDocumentWithMeta, pendingImageLabel, type DocumentEdit } from '../docx/text-document.js';
+import type { TypographySpec } from '../docx/typography.js';
 import { previewDocxBlockKinds } from '../docx/block-import.js';
 import { cellStyleSource, resolveCheckTarget, resolveTextTarget, type AppliedTocEffect, type TextBatchEdit } from '../docx/text-batch.js';
 import { validateInsertTocEdit } from '../docx/toc.js';
@@ -519,7 +520,7 @@ function isIntervalCovered(length: number, intervals: ReadonlyArray<readonly [nu
   return covered >= length;
 }
 
-export async function editBidDraft(input: { name: string; old: Uint8Array; base?: Uint8Array; host?: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'>; ledger: BidLedger; operations: AgentEdit[]; images: Map<AgentEdit, Uint8Array>; markdownImages: Map<AgentEdit, Uint8Array[]>; kbCopies?: ReadonlyMap<AgentEdit, ResolvedKbCopy>; facts?: ReadonlyMap<AgentEdit, FactResolution> }): Promise<{ output: Uint8Array; ledger: BidLedger; pending: PendingRecord[]; operations: number; results: Array<{ op: string; status: 'applied'; views: Array<{ address: string; kind: string; text: string }> }> }> {
+export async function editBidDraft(input: { name: string; old: Uint8Array; base?: Uint8Array; host?: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'>; ledger: BidLedger; operations: AgentEdit[]; images: Map<AgentEdit, Uint8Array>; markdownImages: Map<AgentEdit, Uint8Array[]>; kbCopies?: ReadonlyMap<AgentEdit, ResolvedKbCopy>; facts?: ReadonlyMap<AgentEdit, FactResolution>; typography?: TypographySpec }): Promise<{ output: Uint8Array; ledger: BidLedger; pending: PendingRecord[]; operations: number; results: Array<{ op: string; status: 'applied'; views: Array<{ address: string; kind: string; text: string }> }> }> {
   const { name, old } = input, ledger = structuredClone(input.ledger), xml = await documentXml(old);
   const ranges = sealRanges(xml), copyRanges = sealCopyRanges(xml), initialPending = new Map(ledger.pending.filter(item => item.draft === name && item.status !== 'removed').map(item => [`_Seal_P_${item.id}`, item]));
   const copyIds = new Map<WordAgentEdit, string>();
@@ -1064,7 +1065,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       });
       const width = layoutBox(xml, position, { stylesXml: new TextDecoder().decode((await validatePackageStructure(input.old)).get('word/styles.xml') ?? new Uint8Array()) }).width / 635;
       const pictureBlocks = new Map(parsed.images.flatMap((image, index) => [[image.placeholder, { paragraph: '<w:p/>', width, atomic: !!imageCaptions[index] || !!imageSeals[index]?.name.startsWith('_Seal_P_') || reasons.length > 0 }] as const]));
-      let content = layoutCaptionedImages(markdownBlocks(effectiveMarkdown, { tokens: parsed.tokens, widthTwips: width }).xml, pictureBlocks, operation.at.includes('/c:'));
+      let content = layoutCaptionedImages(markdownBlocks(effectiveMarkdown, { tokens: parsed.tokens, widthTwips: width, typography: input.typography }).xml, pictureBlocks, operation.at.includes('/c:'));
       if (operation.position === 'after' && isCellEdgeBlock(xml, operation.at, 'last')) content = terminateCellBlocks(content);
       if (operation.position === 'before' && isCellEdgeBlock(xml, operation.at, 'first')) content = startCellBlocks(content);
       let copySeal: { name: string; id: number } | undefined;
@@ -1275,7 +1276,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     else pushPrepared(operation, { op: 'set_cell', at: operation.at, value, yellow, ...(nativeHighlight !== undefined ? { nativeHighlight } : {}), seal });
   }
   const editedResult = prepared.length
-    ? await editTextDocumentWithMeta(old, prepared, input.host)
+    ? await editTextDocumentWithMeta(old, prepared, input.host, undefined, input.typography)
     : {
         bytes: old.slice(),
         tocEffects: [] as AppliedTocEffect[],

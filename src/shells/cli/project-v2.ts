@@ -1,4 +1,4 @@
-import { lstat, readdir, readFile, realpath } from "node:fs/promises";
+import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import type { HostPort } from "../../core/host.js";
 import {
@@ -46,6 +46,13 @@ import {
 } from "../../core/docx/read-document.js";
 import type { ExtractionRange } from "../../core/docx/range-extraction.js";
 import { markdownImageTokens } from "../../core/docx/markdown.js";
+import {
+  TYPOGRAPHY_FORMAT,
+  parseTypographySpec,
+  validateTypographySpec,
+  type TypographySpec,
+  type TypographyState,
+} from "../../core/docx/typography.js";
 import { sha256Hex } from "../../core/docx/zip.js";
 import {
   entryPolicy,
@@ -148,6 +155,58 @@ export async function readOutlineState(root: string): Promise<OutlineState> {
     if ((error as NodeJS.ErrnoException).code === "ENOENT") {
       return { kind: "missing" };
     }
+    return {
+      kind: "error",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+async function inspectProjectJsonFile(
+  root: string,
+  filename: string,
+): Promise<
+  | { status: "missing"; target: string }
+  | { status: "regular"; physicalTarget: string }
+  | { status: "invalid"; reason: string }
+> {
+  const target = path.join(root, filename);
+  try {
+    const info = await lstat(target);
+    if (!info.isFile() || info.isSymbolicLink()) {
+      return { status: "invalid", reason: `${filename} 不是项目内的普通文件` };
+    }
+    const [physicalRoot, physicalTarget] = await Promise.all([
+      realpath(root),
+      realpath(target),
+    ]);
+    if (physicalTarget !== path.join(physicalRoot, filename)) {
+      return { status: "invalid", reason: `${filename} 路径越界` };
+    }
+    return { status: "regular", physicalTarget };
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+      return { status: "missing", target };
+    }
+    return {
+      status: "invalid",
+      reason: error instanceof Error ? error.message : String(error),
+    };
+  }
+}
+
+/** Read and validate project-level typography.json, failing closed on symlinks or invalid data. */
+export async function readTypographyState(root: string): Promise<TypographyState> {
+  const inspected = await inspectProjectJsonFile(root, "typography.json");
+  if (inspected.status === "missing") return { kind: "missing" };
+  if (inspected.status === "invalid") {
+    return { kind: "error", reason: inspected.reason };
+  }
+  try {
+    const bytes = await readFile(inspected.physicalTarget);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
+    return parseTypographySpec(text);
+  } catch (error) {
     return {
       kind: "error",
       reason: error instanceof Error ? error.message : String(error),
@@ -1648,6 +1707,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
   }
   const requirements = await readRequirementsState(root);
   const outline = await readOutlineState(root);
+  const typography = await readTypographyState(root);
   const materials = await listProjectMaterials(root);
   const sources = await registeredTenderSources(root, project, ledger);
   const decoder = new TextDecoder("utf-8", { fatal: true });
@@ -1833,6 +1893,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
       anchor.value,
       requirements,
       outline,
+      typography,
       materials,
       facts,
       loaded.identity,
@@ -1855,6 +1916,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     requirements,
     requirementResults,
     outline,
+    typography,
     outlineConfirmation,
     outlineResults,
     outlineSummary: outlineView.summary,
@@ -2075,6 +2137,7 @@ async function diagnoseEditFailure(input: {
   facts: ReadonlyMap<AgentEdit, FactResolution>;
   resolutionErrors?: ReadonlyMap<number, string>;
   reason: string;
+  typography?: TypographySpec;
 }) {
   const {
     name,
@@ -2089,6 +2152,7 @@ async function diagnoseEditFailure(input: {
     facts,
     resolutionErrors,
     reason,
+    typography,
   } = input;
   let cachedXml: string | null | undefined;
   let cachedHintBlocks: ReturnType<typeof bodyHintBlocks> | undefined;
@@ -2209,6 +2273,7 @@ async function diagnoseEditFailure(input: {
         markdownImages,
         kbCopies,
         facts,
+        ...(typography ? { typography } : {}),
       });
       results.push({
         index,
@@ -2318,6 +2383,69 @@ export async function writeOutlineFile(
   await host.writeFiles([
     { path: target, data: new TextEncoder().encode(serialized) },
   ]);
+}
+
+function projectMutationIsolationTargets(
+  root: string,
+  project: Awaited<ReturnType<typeof readProject>>,
+) {
+  return {
+    files: project.tenders.map((item) => path.resolve(root, item.copy)),
+    directories: [path.join(root, "tender"), path.join(root, "draft")],
+  };
+}
+
+/** Validate and atomically write typography.json inside the project directory. */
+export async function writeTypographyFile(
+  host: HostPort,
+  root: string,
+  project: Awaited<ReturnType<typeof readProject>>,
+  rawSpec: unknown,
+): Promise<{ spec: TypographySpec; digest: string }> {
+  const spec = validateTypographySpec(rawSpec);
+  const serialized = JSON.stringify(spec, null, 2);
+  const reparsed = parseTypographySpec(serialized);
+  if (reparsed.kind !== "value") {
+    throw new Error(
+      `排版规范序列化校验失败：${reparsed.kind === "error" ? reparsed.reason : reparsed.kind}`,
+    );
+  }
+  if (!host.writeFiles) throw new Error("宿主不支持原子文件批次");
+  const target = path.join(root, "typography.json");
+  assertOutputIsolation(
+    { files: [target] },
+    projectMutationIsolationTargets(root, project),
+  );
+  const inspected = await inspectProjectJsonFile(root, "typography.json");
+  if (inspected.status === "invalid") {
+    throw new Error(inspected.reason);
+  }
+  await host.writeFiles([
+    { path: target, data: new TextEncoder().encode(serialized) },
+  ]);
+  return { spec: reparsed.spec, digest: reparsed.digest };
+}
+
+/** Safely remove project typography.json when present inside the project directory. */
+export async function clearTypographyFile(
+  _host: HostPort,
+  root: string,
+  project: Awaited<ReturnType<typeof readProject>>,
+): Promise<{ cleared: boolean }> {
+  const target = path.join(root, "typography.json");
+  assertOutputIsolation(
+    { files: [target] },
+    projectMutationIsolationTargets(root, project),
+  );
+  const inspected = await inspectProjectJsonFile(root, "typography.json");
+  if (inspected.status === "missing") {
+    return { cleared: false };
+  }
+  if (inspected.status === "invalid") {
+    throw new Error(inspected.reason);
+  }
+  await unlink(inspected.physicalTarget);
+  return { cleared: true };
 }
 
 export async function runProject(
@@ -2910,6 +3038,61 @@ export async function runProjectUnlocked(
       summary: view.summary,
     };
   }
+  if (action === "typography") {
+    const subAction = flag(args, "action", "get");
+    if (subAction !== "get" && subAction !== "save" && subAction !== "clear") {
+      throw new Error(
+        "typography 的 action 必须为 get、save 或 clear",
+      );
+    }
+    if (subAction === "get") {
+      if (args.includes("--spec")) {
+        throw new Error("typography get 不接受 --spec 参数");
+      }
+      const state = await readTypographyState(root);
+      if (state.kind === "missing") {
+        return { kind: "missing" };
+      }
+      if (state.kind === "error") {
+        return {
+          kind: "error",
+          reason: state.reason,
+          action:
+            "typography.json 损坏或格式无效；请用 seal_typography(action=\"save\" | \"clear\") 修复或清除。",
+        };
+      }
+      return {
+        kind: "value",
+        digest: state.digest,
+        spec: state.spec,
+      };
+    }
+    if (subAction === "clear") {
+      if (args.includes("--spec")) {
+        throw new Error("typography clear 不接受 --spec 参数");
+      }
+      return await clearTypographyFile(host, root, project);
+    }
+    let rawSpec: unknown;
+    try {
+      rawSpec = JSON.parse(flag(args, "spec"));
+    } catch (error) {
+      if (
+        error instanceof Error &&
+        error.message.startsWith("缺少 --spec")
+      ) {
+        throw new Error("缺少 --spec；请提供排版规范 JSON 对象进行保存。");
+      }
+      throw new Error("spec 必须是合法的 JSON");
+    }
+    const saved = await writeTypographyFile(host, root, project, rawSpec);
+    return {
+      saved: true,
+      format: TYPOGRAPHY_FORMAT,
+      digest: saved.digest,
+      spec: saved.spec,
+    };
+  }
   const name = volume(flag(args, "draft"));
   const draft = await draftPath(root, name),
     base = await draftPath(root, name, true);
@@ -3018,6 +3201,14 @@ export async function runProjectUnlocked(
       kbCopies,
       resolutionErrors,
     } = await resolveOperations(host, root, project, operations, loadedFacts);
+    const typographyState = await readTypographyState(root);
+    if (typographyState.kind === "error") {
+      throw new Error(
+        `项目排版规范 typography.json 损坏或格式无效：${typographyState.reason}；请先用 seal_typography(action="save" | "clear") 修复后再编辑草稿。`,
+      );
+    }
+    const typography =
+      typographyState.kind === "value" ? typographyState.spec : undefined;
     const baseBytes = await readBase(root, base);
     let result: Awaited<ReturnType<typeof editBidDraft>>;
     const diagnosticLedger = structuredClone(ledger);
@@ -3037,6 +3228,7 @@ export async function runProjectUnlocked(
         markdownImages,
         kbCopies,
         facts,
+        ...(typography ? { typography } : {}),
       });
     } catch (error) {
       const reason = error instanceof Error ? error.message : String(error);
@@ -3053,6 +3245,7 @@ export async function runProjectUnlocked(
         facts,
         resolutionErrors,
         reason,
+        ...(typography ? { typography } : {}),
       });
       throw new Error(JSON.stringify(diagnostic));
     }
@@ -3075,6 +3268,6 @@ export async function runProjectUnlocked(
     };
   }
   throw new Error(
-    "支持的 project 命令：init、read、extract、edit、check、requirements、outline",
+    "支持的 project 命令：init、read、extract、edit、check、requirements、outline、typography",
   );
 }

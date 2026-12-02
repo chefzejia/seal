@@ -93,23 +93,31 @@ const readOutput = {
   render: renderDocRead,
 };
 
-function parseCursorInput(cursor: unknown): Record<string, unknown> {
-  let parsed: unknown = cursor;
-  if (typeof cursor === "string") {
+function parseJsonObjectParam(
+  input: unknown,
+  invalidJsonMessage: string,
+  notObjectMessage: string,
+): Record<string, unknown> {
+  let parsed: unknown = input;
+  if (typeof input === "string") {
     try {
-      parsed = JSON.parse(cursor);
+      parsed = JSON.parse(input);
     } catch {
-      throw new Error(
-        "cursor 参数无效：不是合法 JSON；请原样传入上一次返回的 next.cursor 对象或去掉 cursor 从头读取。",
-      );
+      throw new Error(invalidJsonMessage);
     }
   }
   if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
-    throw new Error(
-      "cursor 参数无效：必须为 JSON 对象（或合法 JSON 对象字符串）；请原样传入上一次返回的 next.cursor 或去掉 cursor 从头读取。",
-    );
+    throw new Error(notObjectMessage);
   }
   return parsed as Record<string, unknown>;
+}
+
+function parseCursorInput(cursor: unknown): Record<string, unknown> {
+  return parseJsonObjectParam(
+    cursor,
+    "cursor 参数无效：不是合法 JSON；请原样传入上一次返回的 next.cursor 对象或去掉 cursor 从头读取。",
+    "cursor 参数无效：必须为 JSON 对象（或合法 JSON 对象字符串）；请原样传入上一次返回的 next.cursor 或去掉 cursor 从头读取。",
+  );
 }
 
 async function root(
@@ -626,6 +634,83 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             options.push("--update-volumes", JSON.stringify(args.updateVolumes));
           }
           return { json: JSON.stringify(await runProject(host, options)) };
+        },
+      }),
+    ),
+  );
+  ctx.effect(() =>
+    ctx.tools.register(
+      defineTool({
+        name: "seal_typography",
+        description:
+          "读取、保存或清除项目排版规范（typography.json）。仅作用于后续新增的 Markdown 段落/标题/列表/表格及新插图片，不改动招标原模板或「原文照搬（verbatim）」块。",
+        parameters: {
+          project: projectParameter,
+          action: {
+            type: "string",
+            enum: ["get", "save", "clear"],
+            required: true,
+            description:
+              "操作：get 只读获取当前排版规范；save 校验并写入排版规范；clear 删除项目 typography.json。",
+          },
+          spec: {
+            type: "json",
+            description:
+              "action=save 必填，排版规范 JSON 对象（含 body、headings['1'..'6']、list、table、image.defaultAlignment 与 sourceNote；严格白名单校验，支持 JSON 对象或 JSON 字符串）。",
+          },
+        },
+        output,
+        async execute(
+          args: Common & { action: string; spec?: unknown },
+          exec,
+        ) {
+          const project = await root(ctx, args, exec);
+          if (
+            args.action !== "get" &&
+            args.action !== "save" &&
+            args.action !== "clear"
+          ) {
+            throw new Error("action 必须为 get、save 或 clear。");
+          }
+          if (args.action === "get" || args.action === "clear") {
+            if (args.spec !== undefined) {
+              throw new Error(`action=${args.action} 不接受 spec 参数。`);
+            }
+            return {
+              json: JSON.stringify(
+                await runProject(host, [
+                  "typography",
+                  "--project",
+                  project,
+                  "--action",
+                  args.action,
+                ]),
+              ),
+            };
+          }
+          if (args.spec === undefined) {
+            throw new Error(
+              "action=save 必须提供 spec 参数（排版规范 JSON 对象）。",
+            );
+          }
+          const parsedSpec = parseJsonObjectParam(
+            args.spec,
+            "spec 参数无效：不是合法 JSON。",
+            "spec 参数无效：必须为 JSON 对象（或合法 JSON 对象字符串）。",
+          );
+          return {
+            json: JSON.stringify(
+              await runProject(host, [
+                "typography",
+                "--project",
+                project,
+                "--action",
+                "save",
+                "--spec",
+                JSON.stringify(parsedSpec),
+              ]),
+            ),
+          };
         },
       }),
     ),

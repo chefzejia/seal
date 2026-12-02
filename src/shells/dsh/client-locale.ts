@@ -458,6 +458,14 @@ export const zh = {
   mandatoryKbExcludedToast: "已排除本标不用的必放项",
   mandatoryKbAllHandled: "全部必放项已挂载或明确排除",
   mandatoryKbUnhandledCount: "必放待处理",
+  typographyTitle: "排版规范",
+  typographyConfigured: "已启用",
+  typographyError: "配置异常",
+  typographyClear: "清除排版规范",
+  typographyCleared: "已清除排版规范",
+  typographyScopeHint:
+    "仅作用于新增的 Markdown 正文、标题、列表、表格与新插图片；不改动招标原模板与「原文照搬」块。",
+  typographyDetailToggle: "查看详情",
 };
 export const en: Record<keyof typeof zh, string> = {
   ...zh,
@@ -921,4 +929,12 @@ export const en: Record<keyof typeof zh, string> = {
   mandatoryKbExcludedToast: "Mandatory item excluded",
   mandatoryKbAllHandled: "All mandatory items bound or excluded",
   mandatoryKbUnhandledCount: "Mandatory pending",
+  typographyTitle: "Typography spec",
+  typographyConfigured: "Active",
+  typographyError: "Invalid",
+  typographyClear: "Clear typography",
+  typographyCleared: "Typography spec cleared",
+  typographyScopeHint:
+    "Applies only to newly inserted Markdown sections, headings, lists, tables, and images; tender templates and verbatim copies remain untouched.",
+  typographyDetailToggle: "Details",
 };

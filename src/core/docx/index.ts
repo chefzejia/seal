@@ -23,3 +23,22 @@ export {
   type TocHeading,
   type TocPageHint,
 } from "./toc.js";
+export {
+  TYPOGRAPHY_FORMAT,
+  buildParagraphPrXml,
+  buildRunPrXml,
+  mergeParagraphPrXml,
+  parseTypographySpec,
+  validateTypographySpec,
+  type TypographyAlignment,
+  type TypographyHeadingLevel,
+  type TypographyImageSpec,
+  type TypographyLineRule,
+  type TypographyParagraphSpec,
+  type TypographyRunSpec,
+  type TypographySpec,
+  type TypographyState,
+  type TypographyTableBodySpec,
+  type TypographyTableHeaderSpec,
+  type TypographyTableSpec,
+} from "./typography.js";

@@ -62,6 +62,7 @@
 | `import_docx_blocks` | 跨 `.docx` 白名单无损块导入（供子系统 3 `copy_from_kb` 调用） | 从源 `.docx` 切片 `p:N..t:M` 顶层段落与表格；剥离段落级 `w:sectPr`、清理断端孤立标记、将源 `_Seal_*` 书签改名为 `Original_*`；对修订、批注、脚注/尾注、OLE/ActiveX/VML/Chart/SmartArt/`wp:anchor`/`mc:AlternateContent`、非 PNG/JPEG 图片与非 `http(s)/mailto` 外部链接一律 fail-closed 拒绝；闭环导入关联样式（加 `SealCopy_<hash>_` 前缀、去 `w:default`、保留标题大纲级）与列表编号（合法 `<w:abstractNum>` 在 `<w:num>` 之前），重映射全部内部标识并将绘制对象命名为 `Seal image <N>` 纳入 C16 版面拟合与审计，包入 `_Seal_C_` 范围 |
 
 - `replace`、`set_cell`、`insert_rows`、`insert` 也可以携带 `pending: { category, note }`，写入的文字直接带黄标并登记为待定项。
+- **可选排版规范（`TypographySpec`，格式标识 `seal-typography-1`）**：由项目级配置按需传入，仅作用于 `insert` / Markdown 生成的段落、标题（保留已有样式并在其上叠加显式配置属性或补齐无样式标题）、列表与表格，以及未显式传入 `alignment` 的 `insert_image` / Markdown 内嵌图片；不修改任何原有模板段落/表格（`replace`、`set_cell`、`check`、`insert_rows`）及 `import_docx_blocks` 导入块。未提供排版规范时，生成 XML 与默认行为完全保持逐字节一致。
 - 子系统 3 可以要求把某个操作写入的文字包进一个 Seal 范围（第九节），引擎负责落位并分配不重复的书签编号。
 - 编辑与已有 Seal 范围的关系：
   - 编辑区间落在某个范围之内（含与范围完全重合）：范围保留、编号不变，范围内文字随之改变；

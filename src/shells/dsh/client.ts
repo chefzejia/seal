@@ -46,6 +46,8 @@ import {
 } from "../../core/bid/outline.js";
 import type { KbExclusionRecord } from "../../core/bid/project.js";
 import type { RequirementsState } from "../../core/bid/requirements.js";
+import type { TypographyState } from "../../core/docx/typography.js";
+import { buildTypographySummary } from "../../workbench/typography.js";
 import {
   applyOutlineDraftEdit,
   bindEvidenceToNode,
@@ -141,6 +143,7 @@ type ReviewState = {
   ready: boolean;
   blockingCounts: Record<string, number>;
   outlineSummary?: OutlineSummaryOverview;
+  typography?: TypographyState;
   limitations: string[];
   groups: Array<{
     id: string;
@@ -2571,6 +2574,109 @@ currentWindow.__ModuleLoader__.load({
                       ),
                     ),
                   ),
+                (() => {
+                  const typographyState = review.typography;
+                  if (!typographyState || typographyState.kind === "missing") {
+                    return null;
+                  }
+                  const uiLocale = t("localeCode") === "en" ? "en" : "zh";
+                  const summary = buildTypographySummary(
+                    typographyState,
+                    uiLocale,
+                  );
+                  if (summary.status === "missing") return null;
+                  return h(
+                    "div",
+                    { className: "seal-banner" },
+                    h(
+                      "div",
+                      { className: "seal-row seal-between" },
+                      h(
+                        "div",
+                        { className: "seal-row" },
+                        h(
+                          "strong",
+                          { className: "seal-small" },
+                          t("typographyTitle"),
+                        ),
+                        h(
+                          "span",
+                          {
+                            className: `seal-badge ${summary.status === "error" ? "seal-badge-error" : "seal-badge-info"}`,
+                          },
+                          summary.status === "error"
+                            ? t("typographyError")
+                            : t("typographyConfigured"),
+                        ),
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "seal-btn-sm",
+                          disabled: action.busy || dirty,
+                          onClick: () =>
+                            action.run(async () => {
+                              await api("typography_clear", {
+                                projectId: review.projectId,
+                                revision: review.revision,
+                              });
+                              resource.reload();
+                            }, t("typographyCleared")),
+                        },
+                        t("typographyClear"),
+                      ),
+                    ),
+                    summary.status === "error" &&
+                      summary.error &&
+                      h("p", { className: "seal-error" }, summary.error),
+                    summary.badges.length > 0 &&
+                      h(
+                        "div",
+                        { className: "seal-section-bar" },
+                        ...summary.badges.map((badge, index) =>
+                          h(
+                            "span",
+                            {
+                              key: `${index}-${badge}`,
+                              className: "seal-badge",
+                            },
+                            badge,
+                          ),
+                        ),
+                      ),
+                    summary.status === "configured" &&
+                      h(
+                        "details",
+                        null,
+                        h(
+                          "summary",
+                          { className: "seal-small" },
+                          t("typographyDetailToggle"),
+                        ),
+                        summary.rows.length > 0 &&
+                          h(
+                            "dl",
+                            { className: "seal-fields seal-small" },
+                            ...summary.rows.flatMap((row) => [
+                              h("dt", { key: `${row.key}-l` }, row.label),
+                              h("dd", { key: `${row.key}-v` }, row.value),
+                            ]),
+                          ),
+                        summary.sourceNote &&
+                          h(
+                            "p",
+                            { className: "seal-small seal-muted" },
+                            summary.sourceNote,
+                          ),
+                        h(
+                          "p",
+                          { className: "seal-small seal-muted" },
+                          t("typographyScopeHint"),
+                        ),
+                      ),
+                  );
+                })(),
                 h(
                   "nav",
                   { className: "seal-tabs" },

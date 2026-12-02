@@ -7,7 +7,7 @@ export const SEAL_BID_SKILL = {
 
 ## 铁律（严格遵守）
 
-1. **只经 Seal 工具操作文档与资料**：草稿（\`draft/\`）、台账（\`ledger.json\`）、要求清单（\`requirements.json\`）、编制大纲（\`outline.json\`）与企业知识库只能通过 \`seal_*\` 工具读写；严禁用通用文件工具、Shell 或脚本直接修改 XML、JSON 或知识库文件。
+1. **只经 Seal 工具操作文档与资料**：草稿（\`draft/\`）、台账（\`ledger.json\`）、要求清单（\`requirements.json\`）、编制大纲（\`outline.json\`）、排版规范（\`typography.json\`）与企业知识库只能通过 \`seal_*\` 工具读写；严禁用通用文件工具、Shell 或脚本直接修改 XML、JSON 或知识库文件。
 2. **禁止越权与编造**：商业决定确认、大纲确认锁定、原文改动接受、跳过空白过目、资料核实、要求覆盖标记与终稿导出只能由人在 Seal 工作台执行。绝不编造不存在的资质、业绩、产品参数、金额或证据记录。
 
 ## 两种工作模式
@@ -39,8 +39,9 @@ export const SEAL_BID_SKILL = {
 
 ## 阶段二 · 按确认大纲编制草稿（\`direct\` 模式直接从本阶段开始）
 
-### 1. 读入最新确认版大纲
+### 1. 读入最新确认版大纲与建立排版规范
 - 若项目存在 \`outline.json\`，先调用 \`seal_outline(action="get")\` 读入最新人工确认版大纲（含人调整后的章节树、单节 \`note\` 写作批注、已绑定的 KB 记录、以及人在大纲页补传的 \`materials/\` 文件与 PDF \`renderedPages\`）。
+- **提取并固化排版规范（\`seal_typography\`）**：对照招标文件中的格式与排版要求（正文/标题字体字号、行距、首行缩进、段落居中与对齐、表格表头底纹/边框/内边距、图片默认对齐），在生成 Markdown 自拟/改写内容或批量插图前，先调用 \`seal_typography(action="save", spec={...})\` 保存一次项目排版规范（支持 \`action="get"\` 查看或 \`action="clear"\` 清除）。该规范**仅作用于后续新增的 Markdown 段落/标题/列表/表格与未显式指定对齐的新插图片**，绝不会篡改招标原格式模板或「原文照搬（\`verbatim\`）」跨 DOCX 复制块。
 
 ### 2. 复制格式文件创建分册
 - 严格按确认大纲中含启用节点（\`included: true\`）的分册与 \`ranges\` 调用 \`seal_doc_extract(tender, draft, ranges)\`（\`ranges\` 为有序 \`[{ from, to }]\` 顶层块区间）创建各分册草稿（\`direct\` 模式若无 \`outline.json\` 则直接先读招标文件保存 \`requirements.json\` 再提取）。

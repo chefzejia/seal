@@ -13,6 +13,7 @@ import { extractFirstParagraphPr, sanitizeInsertedBodyParagraphPr, xmlElements }
 import { editableText, replaceVisibleRange } from './visible-surgery.js';
 import { remapCopiedIdentities, reserveCopiedIdentities, type RowIdentities } from './row-copies.js';
 import { importDocxBlocks } from './block-import.js';
+import type { TypographySpec } from './typography.js';
 
 export type DocumentEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'insert' }> |
   (Extract<TextBatchEdit, { op: 'insert' }> & { images?: Uint8Array[]; pendingImages?: boolean; imageSeals?: Array<{ name: string; id: number } | undefined>; imageCaptions?: Array<string | undefined>; markdownLiterals?: ReadonlyMap<string, string>; copySeal?: { name: string; id: number } }) |
@@ -27,6 +28,7 @@ export async function editTextDocumentWithMeta(
   edits: readonly DocumentEdit[],
   host: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'> = {},
   pendingFacts?: ReadonlySet<string>,
+  typography?: TypographySpec,
 ): Promise<{
   bytes: Uint8Array;
   tocEffects: AppliedTocEffect[];
@@ -56,6 +58,7 @@ export async function editTextDocumentWithMeta(
       const options = { caption: edit.imageLabel, stylesXml, paragraph: false };
       const drawing = await prepareImage(parts, document + drawings.join('') + extraXmlScratch, edit.image);
       drawings.push(drawing);
+      const alignment = edit.alignment ?? typography?.image?.defaultAlignment;
       prepared.push({
         op: 'insert_prepared_image',
         at: edit.at,
@@ -63,7 +66,7 @@ export async function editTextDocumentWithMeta(
         imageLabel: edit.imageLabel,
         captioned: edit.captioned,
         pending: edit.pending,
-        ...(edit.alignment !== undefined ? { alignment: edit.alignment } : {}),
+        ...(alignment !== undefined ? { alignment } : {}),
         ...(edit.replaceText !== undefined ? { replaceText: edit.replaceText } : {}),
         seal: edit.seal,
         widthTwips: layoutBox(document, position, options).width / 635,
@@ -96,7 +99,7 @@ export async function editTextDocumentWithMeta(
       if (parsed.images.length !== (edit.images?.length ?? 0)) throw new Error('Markdown 图片文件未完整提供');
       const anchor = resolveAddress(document, edit.at);
       const position = edit.position === 'before' ? anchor.start : anchor.end;
-      let content = markdownBlocks(edit.markdown, { tokens: parsed.tokens, paragraphProperties: sanitizeInsertedBodyParagraphPr(extractFirstParagraphPr(anchor.xml)), headingStyles: headingMap, yellow: edit.yellow, widthTwips: layoutBox(document, position, { stylesXml, paragraph: false }).width / 635 }).xml;
+      let content = markdownBlocks(edit.markdown, { tokens: parsed.tokens, paragraphProperties: sanitizeInsertedBodyParagraphPr(extractFirstParagraphPr(anchor.xml)), headingStyles: headingMap, yellow: edit.yellow, widthTwips: layoutBox(document, position, { stylesXml, paragraph: false }).width / 635, typography }).xml;
       const preview = applyTextBatch(document, [{ op: 'insert', at: edit.at, position: edit.position, markdown: edit.markdown, compiledXml: content }]);
       const captioned = new Map<string, { paragraph: string; width: number; atomic: boolean }>();
       for (let index = 0; index < parsed.images.length; index++) {
@@ -112,7 +115,7 @@ export async function editTextDocumentWithMeta(
         const drawing = await prepareImage(parts, preview + drawings.join('') + extraXmlScratch, edit.images![index]);
         drawings.push(drawing);
         const atomic = !!label || !!caption;
-        captioned.set(placeholder, { paragraph: imageParagraph(drawing, label + (caption ?? ''), pending, seal, atomic), width: layoutBox(preview, imagePosition, imageOptions).width / 635, atomic });
+        captioned.set(placeholder, { paragraph: imageParagraph(drawing, label + (caption ?? ''), pending, seal, atomic, typography?.image?.defaultAlignment ?? 'left'), width: layoutBox(preview, imagePosition, imageOptions).width / 635, atomic });
       }
       content = layoutCaptionedImages(content, captioned, edit.at.includes('/c:'));
       if (edit.position === 'after' && isCellEdgeBlock(document, edit.at, 'last')) content = terminateCellBlocks(content);
@@ -213,6 +216,6 @@ export async function editTextDocumentWithMeta(
 }
 
 /** Apply text operations in memory and return bytes only after package structure validates. */
-export async function editTextDocument(source: Uint8Array, edits: readonly DocumentEdit[], host: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'> = {}, pendingFacts?: ReadonlySet<string>): Promise<Uint8Array> {
-  return (await editTextDocumentWithMeta(source, edits, host, pendingFacts)).bytes;
+export async function editTextDocument(source: Uint8Array, edits: readonly DocumentEdit[], host: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'> = {}, pendingFacts?: ReadonlySet<string>, typography?: TypographySpec): Promise<Uint8Array> {
+  return (await editTextDocumentWithMeta(source, edits, host, pendingFacts, typography)).bytes;
 }

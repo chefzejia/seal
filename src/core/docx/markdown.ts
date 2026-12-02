@@ -2,6 +2,15 @@ import { marked, type Token, type Tokens, type TokensList } from 'marked';
 import { assertXmlCharacters, escapeXml, injectHighlightYellow, xmlElements } from './xml.js';
 import { captionedCellImage, startCellBlocks, terminateCellBlocks } from './image-insert.js';
 import { layoutBox } from './layout.js';
+import {
+  buildParagraphPrXml,
+  buildRunPrXml,
+  mergeParagraphPrXml,
+  type TypographyHeadingLevel,
+  type TypographyParagraphSpec,
+  type TypographyRunSpec,
+  type TypographySpec,
+} from './typography.js';
 
 type InlineFlags = { bold?: boolean; italic?: boolean };
 
@@ -65,11 +74,11 @@ export function layoutCaptionedImages(xml: string, images: ReadonlyMap<string, {
   return paragraphs.reverse().reduce((output, item) => output.slice(0, item.start) + item.value + output.slice(item.end), xml);
 }
 
-function runs(tokens: readonly Token[], flags: InlineFlags = {}): string {
+function runs(tokens: readonly Token[], flags: InlineFlags = {}, baseRunSpec?: TypographyRunSpec): string {
   return tokens.map(token => {
-    if (token.type === 'strong') return runs((token as Tokens.Strong).tokens, { ...flags, bold: true });
-    if (token.type === 'em') return runs((token as Tokens.Em).tokens, { ...flags, italic: true });
-    if (token.type === 'link') return runs((token as Tokens.Link).tokens, flags);
+    if (token.type === 'strong') return runs((token as Tokens.Strong).tokens, { ...flags, bold: true }, baseRunSpec);
+    if (token.type === 'em') return runs((token as Tokens.Em).tokens, { ...flags, italic: true }, baseRunSpec);
+    if (token.type === 'link') return runs((token as Tokens.Link).tokens, flags, baseRunSpec);
     if (token.type === 'image') throw new Error('Markdown 图片必须通过图片插入能力处理');
     if (token.type === 'br') return '<w:r><w:br/></w:r>';
     if (token.type === 'html') {
@@ -77,16 +86,56 @@ function runs(tokens: readonly Token[], flags: InlineFlags = {}): string {
       throw new Error('Markdown 内不支持原始 HTML');
     }
     const text = 'text' in token && typeof token.text === 'string' ? token.text : token.raw;
-    const properties = flags.bold || flags.italic ? `<w:rPr>${flags.bold ? '<w:b/>' : ''}${flags.italic ? '<w:i/>' : ''}</w:rPr>` : '';
+    const properties = baseRunSpec
+      ? buildRunPrXml(baseRunSpec, flags)
+      : (flags.bold || flags.italic ? `<w:rPr>${flags.bold ? '<w:b/>' : ''}${flags.italic ? '<w:i/>' : ''}</w:rPr>` : '');
     return `<w:r>${properties}<w:t xml:space="preserve">${escapeXml(text)}</w:t></w:r>`;
   }).join('');
 }
 
 function paragraph(content: string, properties = ''): string { return `<w:p>${properties}${content}</w:p>`; }
 
-export function markdownBlocks(markdown: string, options: { paragraphProperties?: string; headingStyles?: ReadonlyMap<number, string>; yellow?: boolean; tokens?: TokensList; widthTwips?: number } = {}): { xml: string; missingHeadings: number[] } {
+export function markdownBlocks(markdown: string, options: { paragraphProperties?: string; headingStyles?: ReadonlyMap<number, string>; yellow?: boolean; tokens?: TokensList; widthTwips?: number; typography?: TypographySpec } = {}): { xml: string; missingHeadings: number[] } {
   assertXmlCharacters(markdown);
   const missing = new Set<number>(), normal = options.paragraphProperties ?? '';
+  const typography = options.typography;
+  const bodySpec = typography?.body;
+  const bodyPPr = bodySpec ? mergeParagraphPrXml(normal, bodySpec) : normal;
+  const bodyRunSpec: TypographyRunSpec | undefined = bodySpec;
+  const listSpec: TypographyParagraphSpec | undefined = typography
+    ? typography.list
+      ? {
+          ...typography.body,
+          ...typography.list,
+          ...(typography.list.lineSpacing !== undefined && typography.list.lineRule === undefined
+            ? { lineRule: 'auto' as const }
+            : {}),
+        }
+      : typography.body
+    : undefined;
+  const listPPr = listSpec ? mergeParagraphPrXml(normal, listSpec) : normal;
+  const listPrefixRPr = listSpec ? buildRunPrXml(listSpec) : '';
+  const tableSpec = typography?.table;
+  const bodyFontFallback: TypographyRunSpec | undefined = typography?.body && (typography.body.eastAsiaFont !== undefined || typography.body.asciiFont !== undefined)
+    ? {
+        ...(typography.body.eastAsiaFont !== undefined ? { eastAsiaFont: typography.body.eastAsiaFont } : {}),
+        ...(typography.body.asciiFont !== undefined ? { asciiFont: typography.body.asciiFont } : {}),
+      }
+    : undefined;
+  const tableBodySpec = tableSpec?.body
+    ? { ...bodyFontFallback, ...tableSpec.body }
+    : bodyFontFallback;
+  const tableHeaderSpec = tableSpec?.header
+    ? { ...tableBodySpec, bold: true, ...tableSpec.header }
+    : tableBodySpec
+      ? { ...tableBodySpec, bold: true }
+      : undefined;
+  const borderColor = tableSpec?.borderColor ?? 'auto';
+  const borderSize = tableSpec?.borderSizeEighthPt ?? 4;
+  const headerFill = tableSpec?.header?.fillColor ?? 'F2F2F2';
+  const vTwips = tableSpec?.cellPaddingVerticalPt !== undefined ? Math.round(tableSpec.cellPaddingVerticalPt * 20) : 0;
+  const hTwips = tableSpec?.cellPaddingHorizontalPt !== undefined ? Math.round(tableSpec.cellPaddingHorizontalPt * 20) : 120;
+
   const render = (tokens: readonly Token[]): string => tokens.map(token => {
     if (token.type === 'space') return '';
     if (token.type === 'heading') {
@@ -94,6 +143,18 @@ export function markdownBlocks(markdown: string, options: { paragraphProperties?
       const style = options.headingStyles?.get(heading.depth);
       if (!style) missing.add(heading.depth);
       const outlineLvl = Math.max(0, Math.min(8, heading.depth - 1));
+      const headingSpec = typography?.headings?.[String(heading.depth) as TypographyHeadingLevel];
+      if (headingSpec) {
+        const properties = buildParagraphPrXml(headingSpec, {
+          pStyle: style,
+          outlineLvl: style ? undefined : outlineLvl,
+          defaultKeepNext: !style,
+        });
+        return paragraph(
+          runs(heading.tokens, { bold: !style && headingSpec.bold === undefined ? true : undefined }, headingSpec),
+          properties,
+        );
+      }
       const properties = style
         ? `<w:pPr><w:pStyle w:val="${escapeXml(style)}"/></w:pPr>`
         : `<w:pPr><w:keepNext/><w:outlineLvl w:val="${outlineLvl}"/></w:pPr>`;
@@ -101,14 +162,14 @@ export function markdownBlocks(markdown: string, options: { paragraphProperties?
     }
     if (token.type === 'paragraph' || token.type === 'text') {
       const inline = 'tokens' in token && Array.isArray(token.tokens) ? token.tokens : marked.lexer(token.raw)[0]?.type === 'paragraph' ? (marked.lexer(token.raw)[0] as Tokens.Paragraph).tokens : [];
-      return paragraph(runs(inline), normal);
+      return paragraph(runs(inline, {}, bodyRunSpec), bodyPPr);
     }
     if (token.type === 'list') return (token as Tokens.List).items.map((item, index) => {
       const list = token as Tokens.List;
       const prefix = list.ordered ? `${Number(list.start) + index}. ` : '• ';
       const first = item.tokens[0];
       const inline = first && 'tokens' in first && Array.isArray(first.tokens) ? first.tokens : [];
-      return paragraph(`<w:r><w:t xml:space="preserve">${escapeXml(prefix)}</w:t></w:r>${runs(inline)}`, normal) + render(item.tokens.slice(1));
+      return paragraph(`<w:r>${listPrefixRPr}<w:t xml:space="preserve">${escapeXml(prefix)}</w:t></w:r>${runs(inline, {}, listSpec)}`, listPPr) + render(item.tokens.slice(1));
     }).join('');
     if (token.type === 'blockquote') return render((token as Tokens.Blockquote).tokens);
     if (token.type === 'table') {
@@ -117,26 +178,38 @@ export function markdownBlocks(markdown: string, options: { paragraphProperties?
       const colCount = Math.max(1, table.header.length);
       const widths = table.header.map((_, index) => Math.floor(width * (index + 1) / colCount) - Math.floor(width * index / colCount));
       const borders = ['top', 'left', 'bottom', 'right', 'insideH', 'insideV']
-        .map(edge => `<w:${edge} w:val="single" w:sz="4" w:space="0" w:color="auto"/>`)
+        .map(edge => `<w:${edge} w:val="single" w:sz="${borderSize}" w:space="0" w:color="${escapeXml(borderColor)}"/>`)
         .join('');
-      const margins = '<w:top w:w="0" w:type="dxa"/><w:left w:w="120" w:type="dxa"/><w:bottom w:w="0" w:type="dxa"/><w:right w:w="120" w:type="dxa"/>';
+      const margins = `<w:top w:w="${vTwips}" w:type="dxa"/><w:left w:w="${hTwips}" w:type="dxa"/><w:bottom w:w="${vTwips}" w:type="dxa"/><w:right w:w="${hTwips}" w:type="dxa"/>`;
       const row = (cells: readonly Tokens.TableCell[], isHeader: boolean) => {
         const trPr = isHeader ? '<w:trPr><w:cantSplit/><w:tblHeader/></w:trPr>' : '<w:trPr><w:cantSplit/></w:trPr>';
         return `<w:tr>${trPr}${cells.map((cell, index) => {
           const colWidth = widths[index] ?? widths.at(-1) ?? width;
-          const align = table.align?.[index];
-          const pPr = align === 'left' || align === 'center' || align === 'right' ? `<w:pPr><w:jc w:val="${align}"/></w:pPr>` : '';
+          const mdAlign = table.align?.[index];
+          const align = mdAlign === 'left' || mdAlign === 'center' || mdAlign === 'right'
+            ? mdAlign
+            : (isHeader ? tableSpec?.header?.alignment : tableSpec?.body?.alignment);
+          const cellParaSpec: TypographyParagraphSpec | undefined =
+            align !== undefined || tableSpec?.body?.lineSpacing !== undefined
+              ? {
+                  ...(align !== undefined ? { alignment: align } : {}),
+                  ...(tableSpec?.body?.lineRule !== undefined ? { lineRule: tableSpec.body.lineRule } : {}),
+                  ...(tableSpec?.body?.lineSpacing !== undefined ? { lineSpacing: tableSpec.body.lineSpacing } : {}),
+                }
+              : undefined;
+          const pPr = cellParaSpec ? buildParagraphPrXml(cellParaSpec, { includeRunPr: false }) : '';
+          const cellRunSpec = isHeader ? tableHeaderSpec : tableBodySpec;
           const tcPr = isHeader
-            ? `<w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="F2F2F2"/><w:vAlign w:val="center"/></w:tcPr>`
+            ? `<w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:shd w:val="clear" w:color="auto" w:fill="${escapeXml(headerFill)}"/><w:vAlign w:val="center"/></w:tcPr>`
             : `<w:tcPr><w:tcW w:w="${colWidth}" w:type="dxa"/><w:vAlign w:val="center"/></w:tcPr>`;
-          return `<w:tc>${tcPr}${paragraph(runs(cell.tokens, isHeader ? { bold: true } : {}), pPr)}</w:tc>`;
+          return `<w:tc>${tcPr}${paragraph(runs(cell.tokens, isHeader && !cellRunSpec ? { bold: true } : {}, cellRunSpec), pPr)}</w:tc>`;
         }).join('')}</w:tr>`;
       };
       return `<w:tbl><w:tblPr><w:tblW w:w="${width}" w:type="dxa"/><w:tblBorders>${borders}</w:tblBorders><w:tblLayout w:type="fixed"/><w:tblCellMar>${margins}</w:tblCellMar></w:tblPr><w:tblGrid>${widths.map(value => `<w:gridCol w:w="${value}"/>`).join('')}</w:tblGrid>${row(table.header, true)}${table.rows.map(item => row(item, false)).join('')}</w:tbl>`;
     }
-    if (token.type === 'code') return paragraph(`<w:r><w:t xml:space="preserve">${escapeXml(token.text)}</w:t></w:r>`, normal);
+    if (token.type === 'code') return paragraph(`<w:r>${buildRunPrXml(bodyRunSpec)}<w:t xml:space="preserve">${escapeXml(token.text)}</w:t></w:r>`, bodyPPr);
     if (token.type === 'html' && /^<!--\s*pagebreak\s*-->$/i.test(token.raw.trim())) return '<w:p><w:r><w:br w:type="page"/></w:r></w:p>';
-    if (token.type === 'hr') return paragraph('<w:r><w:t>---</w:t></w:r>', normal);
+    if (token.type === 'hr') return paragraph(`<w:r>${buildRunPrXml(bodyRunSpec)}<w:t>---</w:t></w:r>`, bodyPPr);
     throw new Error(`不支持的 Markdown 内容：${token.type}`);
   }).join('');
   let xml = render(options.tokens ?? marked.lexer(markdown));
