@@ -2,8 +2,10 @@ import { clientStyle } from "./client-style.js";
 import { zh, en } from "./client-locale.js";
 import { ReviewNavigation } from "../../workbench/navigation.js";
 import {
+  buildAiContinuationSummary,
   dirtyBuffers,
   editBuffer,
+  isSessionBusy,
   type EditBuffer,
   type ReviewItem,
 } from "../../workbench/review.js";
@@ -51,6 +53,7 @@ import { buildTypographySummary } from "../../workbench/typography.js";
 import {
   applyOutlineDraftEdit,
   bindEvidenceToNode,
+  buildMandatoryKbMountPrompt,
   buildOutlineRevisionPrompt,
   buildOutlineView,
   canDeleteOutlineNode,
@@ -65,6 +68,7 @@ import {
   resolveOutlinePrimaryAction,
   runOutlineConfirmFlow,
   unbindEvidenceFromNode,
+  type MandatoryKbStatusItem,
   type OutlineKbRecordSummary,
   type OutlineRowFilter,
   type OutlineRowView,
@@ -1451,6 +1455,7 @@ currentWindow.__ModuleLoader__.load({
               { className: "seal-small" },
               row.draft,
               row.address ? ` · ${row.address}` : "",
+              row.title && row.title !== row.value ? ` · ${row.title}` : "",
               buffer && buffer.value !== buffer.original
                 ? ` · ${t("edited")}`
                 : "",
@@ -1466,7 +1471,15 @@ currentWindow.__ModuleLoader__.load({
               h(
                 "div",
                 null,
-                h("span", { className: "seal-small" }, t("current")),
+                h(
+                  "span",
+                  { className: "seal-small" },
+                  t(
+                    row.code === "C12" || row.code === "C14"
+                      ? "requirementContent"
+                      : "current",
+                  ),
+                ),
                 h("pre", null, row.value),
               ),
             row.reason && h("p", { className: "seal-muted" }, row.reason),
@@ -1531,10 +1544,20 @@ currentWindow.__ModuleLoader__.load({
                 "button",
                 {
                   onClick: () => {
-                    if (row.code === "C17" && !asking && !request.trim()) {
-                      setRequest(
-                        `请按已确认大纲核对并补齐${row.title ? `「${row.title}」` : "该大纲项"}（${row.reason}），完成后重新运行 seal_check。`,
-                      );
+                    if (!asking && !request.trim()) {
+                      if (row.code === "C17") {
+                        setRequest(
+                          `请按已确认大纲核对并补齐${row.title ? `「${row.title}」` : "该大纲项"}（${row.reason}），完成后重新运行 seal_check。`,
+                        );
+                      } else if (row.code === "C12") {
+                        setRequest(
+                          `请核对要求 ${row.id}${row.value ? `（${row.value}）` : ""}：若草稿已有对应内容，请用 seal_requirements(action="patch") 回写响应位置；若尚未响应，请补写对应内容并回写响应位置，完成后重新运行 seal_check。`,
+                        );
+                      } else if (row.code === "C14") {
+                        setRequest(
+                          `请核对要求 ${row.id} 的原文引文问题（${row.reason}），对照招标文件原文修正后重新运行 seal_check。`,
+                        );
+                      }
                     }
                     setAsking((value) => !value);
                   },
@@ -2321,7 +2344,8 @@ currentWindow.__ModuleLoader__.load({
           const { buffers, setBuffers, dirty } = useBuffers(
               `seal:buffers:${sessionId}`,
             ),
-            action = useAction();
+            action = useAction(),
+            continueAction = useAction();
           const [volume, setVolume] = React.useState(""),
             [preview, setPreview] = React.useState<{
               revision: string;
@@ -2329,6 +2353,23 @@ currentWindow.__ModuleLoader__.load({
             } | null>(null);
           const review =
             resource.state.kind === "value" ? resource.state.value : null;
+          const sessionBusy = isSessionBusy(sessionEntry);
+          const aiContinuation =
+            review?.kind === "project"
+              ? buildAiContinuationSummary(
+                  review.blockingCounts,
+                  review.project.drafts.length,
+                  {
+                    C02: t("C02"),
+                    C11: t("C11"),
+                    C12: t("C12"),
+                    C13: t("C13"),
+                    C14: t("C14"),
+                    C16: t("C16"),
+                    C17: t("C17"),
+                  },
+                )
+              : null;
           useProjectAutoRefresh({
             enabled: !dirty && Boolean(cwd),
             cwd,
@@ -2540,6 +2581,41 @@ currentWindow.__ModuleLoader__.load({
                       t(review.exported.stale ? "stale" : "currentFinal"),
                     ),
                 ),
+                review.project.drafts.length > 0 &&
+                  aiContinuation !== null &&
+                  !sessionBusy &&
+                  Boolean(sessionId) &&
+                  h(
+                    "div",
+                    {
+                      className: "seal-callout seal-callout-warn",
+                      style: { marginTop: 8, marginBottom: 8 },
+                    },
+                    h(
+                      "div",
+                      { className: "seal-callout-body" },
+                      h(
+                        "span",
+                        { className: "seal-small" },
+                        `${t("aiContinueTitle")}（${aiContinuation.items.map((x) => `${t(x.code)} ${x.count}`).join("、")}）`,
+                      ),
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "seal-btn-primary seal-btn-sm",
+                        disabled: continueAction.busy || dirty,
+                        onClick: () =>
+                          continueAction.run(
+                            () => send(sessionId, aiContinuation.prompt),
+                            t("aiContinueSent"),
+                          ),
+                      },
+                      t("aiContinueButton"),
+                    ),
+                  ),
+                actionStatus(continueAction),
                 h(
                   "div",
                   { className: "seal-row seal-divider" },
@@ -6293,9 +6369,16 @@ currentWindow.__ModuleLoader__.load({
             op: "outline_exclude_kb" | "outline_restore_kb",
             kbId: string,
             reason?: string,
+            options?: { unbindFromOutline?: boolean },
           ) =>
             action.run(
               async () => {
+                if (
+                  options?.unbindFromOutline &&
+                  editorStateRef.current.isDirty
+                ) {
+                  throw new Error(t("mandatoryKbSaveBeforeAction"));
+                }
                 const sentSeq = localEditSeqRef.current;
                 const res = await api<
                   Extract<OutlineGetResponse, { projectKind: "project" }>
@@ -6304,6 +6387,9 @@ currentWindow.__ModuleLoader__.load({
                   expectedRevision: editorStateRef.current.serverRevision,
                   kbId,
                   ...(reason !== undefined ? { reason } : {}),
+                  ...(options?.unbindFromOutline
+                    ? { unbindFromOutline: true }
+                    : {}),
                 });
                 const reconciled = reconcileOutlineServerPayload({
                   current: editorStateRef.current,
@@ -6311,7 +6397,7 @@ currentWindow.__ModuleLoader__.load({
                   sentSeq,
                   currentSeq: localEditSeqRef.current,
                   isDirtyNow: editorStateRef.current.isDirty,
-                  serverMutatedOutline: false,
+                  serverMutatedOutline: Boolean(options?.unbindFromOutline),
                   conflictMessage: t("outlineConflictBanner"),
                 });
                 if (reconciled.action === "sync_all") {
@@ -6341,6 +6427,21 @@ currentWindow.__ModuleLoader__.load({
                 ? t("mandatoryKbExcludedToast")
                 : t("mandatoryKbRestored"),
             );
+
+          const handleAiMountMandatoryKb = (item: MandatoryKbStatusItem) =>
+            action.run(async () => {
+              if (editorStateRef.current.isDirty) {
+                throw new Error(t("mandatoryKbSaveBeforeAction"));
+              }
+              const targetSessionId = payload.binding?.sessionId;
+              if (!targetSessionId) {
+                throw new Error(t("mandatoryKbNoSession"));
+              }
+              const prompt = buildMandatoryKbMountPrompt(item, {
+                projectName: payload.project.name,
+              });
+              await send(targetSessionId, prompt);
+            }, t("mandatoryKbAiMountSent"));
 
           const handleUploadMaterial = (nodeId: string, defaultTitle?: string) =>
             action.run(async () => {
@@ -6873,24 +6974,73 @@ currentWindow.__ModuleLoader__.load({
                                   },
                                   t("mandatoryKbRestore"),
                                 )
-                              : item.status === "missing" ||
-                                  item.status === "ineligible"
+                              : item.status === "missing"
                                 ? h(
-                                    "button",
-                                    {
-                                      type: "button",
-                                      className: "seal-btn-sm",
-                                      disabled: action.busy,
-                                      onClick: () => {
-                                        setExcludingKbId(
-                                          isExcludingThis ? null : item.id,
-                                        );
-                                        setExcludeReason("");
+                                    React.Fragment,
+                                    null,
+                                    h(
+                                      "button",
+                                      {
+                                        type: "button",
+                                        className: "seal-btn-primary seal-btn-sm",
+                                        disabled:
+                                          action.busy ||
+                                          !payload.binding?.sessionId,
+                                        title: !payload.binding?.sessionId
+                                          ? t("mandatoryKbNoSession")
+                                          : undefined,
+                                        onClick: () =>
+                                          void handleAiMountMandatoryKb(item),
                                       },
-                                    },
-                                    t("mandatoryKbExclude"),
+                                      t("mandatoryKbAiMount"),
+                                    ),
+                                    h(
+                                      "button",
+                                      {
+                                        type: "button",
+                                        className: "seal-btn-sm",
+                                        disabled: action.busy,
+                                        onClick: () => {
+                                          setExcludingKbId(
+                                            isExcludingThis ? null : item.id,
+                                          );
+                                          setExcludeReason("");
+                                        },
+                                      },
+                                      t("mandatoryKbExclude"),
+                                    ),
                                   )
-                                : null,
+                                : item.status === "bound"
+                                  ? h(
+                                      "button",
+                                      {
+                                        type: "button",
+                                        className: "seal-btn-sm",
+                                        disabled: action.busy,
+                                        onClick: () => {
+                                          setExcludingKbId(
+                                            isExcludingThis ? null : item.id,
+                                          );
+                                          setExcludeReason("");
+                                        },
+                                      },
+                                      t("mandatoryKbUnbindAndExclude"),
+                                    )
+                                  : h(
+                                      "button",
+                                      {
+                                        type: "button",
+                                        className: "seal-btn-sm",
+                                        disabled: action.busy,
+                                        onClick: () => {
+                                          setExcludingKbId(
+                                            isExcludingThis ? null : item.id,
+                                          );
+                                          setExcludeReason("");
+                                        },
+                                      },
+                                      t("mandatoryKbExclude"),
+                                    ),
                           ),
                         ),
                         (item.policy.applyWhen ||
@@ -6907,47 +7057,62 @@ currentWindow.__ModuleLoader__.load({
                                 : item.policy.applyWhen,
                           ),
                         isExcludingThis &&
-                          item.status !== "bound" &&
+                          item.status !== "excluded" &&
                           h(
                             "div",
-                            { className: "seal-row" },
-                            h("input", {
-                              value: excludeReason,
-                              maxLength: 300,
-                              style: { flex: "1 1 200px", minWidth: 0 },
-                              placeholder: t(
-                                "mandatoryKbExcludeReasonPlaceholder",
+                            { className: "seal-stack-sm" },
+                            item.status === "bound" &&
+                              h(
+                                "span",
+                                { className: "seal-small seal-muted" },
+                                t("mandatoryKbUnbindHint"),
                               ),
-                              onChange: (event: any) =>
-                                setExcludeReason(String(event.target.value)),
-                            }),
                             h(
-                              "button",
-                              {
-                                type: "button",
-                                className: "seal-btn-primary seal-btn-sm",
-                                disabled: action.busy || !excludeReason.trim(),
-                                onClick: () =>
-                                  void runMandatoryKbAction(
-                                    "outline_exclude_kb",
-                                    item.id,
-                                    excludeReason.trim(),
-                                  ),
-                              },
-                              t("mandatoryKbExcludeConfirm"),
-                            ),
-                            h(
-                              "button",
-                              {
-                                type: "button",
-                                className: "seal-btn-ghost seal-btn-sm",
-                                disabled: action.busy,
-                                onClick: () => {
-                                  setExcludingKbId(null);
-                                  setExcludeReason("");
+                              "div",
+                              { className: "seal-row" },
+                              h("input", {
+                                value: excludeReason,
+                                maxLength: 300,
+                                style: { flex: "1 1 200px", minWidth: 0 },
+                                placeholder: t(
+                                  "mandatoryKbExcludeReasonPlaceholder",
+                                ),
+                                onChange: (event: any) =>
+                                  setExcludeReason(String(event.target.value)),
+                              }),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "seal-btn-primary seal-btn-sm",
+                                  disabled:
+                                    action.busy || !excludeReason.trim(),
+                                  onClick: () =>
+                                    void runMandatoryKbAction(
+                                      "outline_exclude_kb",
+                                      item.id,
+                                      excludeReason.trim(),
+                                      {
+                                        unbindFromOutline:
+                                          item.status === "bound",
+                                      },
+                                    ),
                                 },
-                              },
-                              t("cancelDelete"),
+                                t("mandatoryKbExcludeConfirm"),
+                              ),
+                              h(
+                                "button",
+                                {
+                                  type: "button",
+                                  className: "seal-btn-ghost seal-btn-sm",
+                                  disabled: action.busy,
+                                  onClick: () => {
+                                    setExcludingKbId(null);
+                                    setExcludeReason("");
+                                  },
+                                },
+                                t("cancelDelete"),
+                              ),
                             ),
                           ),
                       );

@@ -1103,7 +1103,13 @@ try {
     const c17Report = await success('seal_check', { project: m37Project, draft: '商务', group: 'C17' });
     assert.ok(Array.isArray(c17Report.results.C17));
 
-    // 8. seal_typography get/save/clear and whitelist validation
+    // 8. seal_typography schema, get/save/clear and whitelist validation
+    const typoToolDef = ctx.tools.definitions().find(tool => tool.name === 'seal_typography');
+    assert.ok(typoToolDef, 'seal_typography tool definition must be registered');
+    const typoSpecDescription = typoToolDef.parameters?.properties?.spec?.description ?? '';
+    for (const token of ['eastAsiaFont', 'alignment', 'both', 'lineRule', 'fillColor', 'defaultAlignment']) {
+      assert.ok(typoSpecDescription.includes(token), `seal_typography spec schema missing ${token}`);
+    }
     const typoMissing = await success('seal_typography', { project: m37Project, action: 'get' });
     assert.equal(typoMissing.kind, 'missing');
     const typoSaved = await success('seal_typography', {

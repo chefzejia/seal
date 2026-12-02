@@ -41,9 +41,11 @@ import {
   confirmOutline,
   excludeMandatoryKbEntry,
   isSafeMaterialPath,
+  parseOutline,
   restoreMandatoryKbEntry,
   validateOutlineInput,
   type OutlineEvidenceBinding,
+  type OutlineNode,
 } from "../../core/bid/outline.js";
 import { sealLedger } from "../../core/bid/ledger-integrity.js";
 import { finalizeDraftMarkers } from "../../core/bid/finalize.js";
@@ -172,7 +174,12 @@ async function itemsFor(snapshot: Snapshot): Promise<ReviewItem[]> {
       /* The original C01 failure remains visible in the review report. */
     }
   }
-  return reviewItems(snapshot.reports, blocks, outlines);
+  return reviewItems(
+    snapshot.reports,
+    blocks,
+    outlines,
+    snapshot.requirements.kind === "value" ? snapshot.requirements.items : [],
+  );
 }
 
 function outlineSummaryFor(snapshot: Snapshot) {
@@ -1948,6 +1955,13 @@ export class WorkbenchHost {
     if (reason.length > 300) {
       throw new Error("排除原因长度不能超过 300 字");
     }
+    if (
+      input.unbindFromOutline !== undefined &&
+      typeof input.unbindFromOutline !== "boolean"
+    ) {
+      throw new Error("unbindFromOutline 必须是布尔值");
+    }
+    const unbindFromOutline = input.unbindFromOutline === true;
     return serializedProject(root, async () => {
       const snapshot = await readProjectSnapshot(this.host, root);
       if (snapshot.revision !== expectedRevision) {
@@ -1962,18 +1976,89 @@ export class WorkbenchHost {
       if (!target) {
         throw new Error("该条目当前不在「必须放入」清单中");
       }
+      const nowIso = new Date().toISOString();
+      let serializedOutline: string | null = null;
+      const outlineTarget = path.join(root, "outline.json");
       if (snapshot.outline.kind === "value") {
-        const boundNode = snapshot.outline.outline.nodes.find(
+        const currentOutline = snapshot.outline.outline;
+        const boundNode = currentOutline.nodes.find(
           (node) =>
             node.included &&
             (node.evidence ?? []).some(
               (ev) => ev.source === "kb" && ev.ref === kbId,
             ),
         );
-        if (boundNode) {
+        if (boundNode && !unbindFromOutline) {
           throw new Error(
             `该必放条目已挂载到启用章节「${boundNode.title}」，请先在大纲中解除绑定并保存后再标为本标不用`,
           );
+        }
+        if (boundNode && unbindFromOutline) {
+          const hasChildrenById = new Set<string>();
+          for (const node of currentOutline.nodes) {
+            if (node.parentId) hasChildrenById.add(node.parentId);
+          }
+          const updatedNodes = currentOutline.nodes.map((node) => {
+            if (!node.included) return node;
+            const existingEvidence = node.evidence ?? [];
+            if (
+              !existingEvidence.some(
+                (ev) => ev.source === "kb" && ev.ref === kbId,
+              )
+            ) {
+              return node;
+            }
+            const remainingEvidence = existingEvidence.filter(
+              (ev) => !(ev.source === "kb" && ev.ref === kbId),
+            );
+            const nextNode: OutlineNode = { ...node };
+            if (remainingEvidence.length === 0) {
+              delete nextNode.evidence;
+            } else {
+              nextNode.evidence = remainingEvidence;
+            }
+            if (
+              node.kind === "attachment" &&
+              node.lockedTemplate !== true &&
+              remainingEvidence.length === 0 &&
+              !(node.requirementIds && node.requirementIds.length > 0) &&
+              !hasChildrenById.has(node.id)
+            ) {
+              nextNode.included = false;
+            }
+            return nextNode;
+          });
+          const candidateOutline = {
+            ...currentOutline,
+            nodes: updatedNodes,
+            updatedAt: nowIso,
+            updatedBy: "human" as const,
+          };
+          const validated = validateOutlineInput(candidateOutline);
+          if (!validated.outline) {
+            throw new Error(
+              validated.errors[0]?.reason ?? "解绑必放条目后大纲校验失败",
+            );
+          }
+          assertLockedTemplateTransitions(currentOutline, validated.outline);
+          const jsonText = JSON.stringify(validated.outline, null, 2);
+          if (parseOutline(jsonText).kind !== "value") {
+            throw new Error("编制大纲序列化校验失败");
+          }
+          assertOutputIsolation(
+            { files: [outlineTarget] },
+            {
+              files: snapshot.project.tenders.map((item) =>
+                path.resolve(root, item.copy),
+              ),
+              directories: [
+                path.join(root, "tender"),
+                path.join(root, "draft"),
+              ],
+            },
+          );
+          await regular(outlineTarget);
+          serializedOutline = jsonText;
         }
       }
       const ledger = structuredClone(snapshot.ledger);
@@ -1991,10 +2076,18 @@ export class WorkbenchHost {
           deadline: snapshot.project.deadline,
         },
         snapshot.secret,
-        new Date().toISOString(),
+        nowIso,
       );
       await sealLedger(ledger, root, snapshot.secret);
       await this.host.writeFiles!([
+        ...(serializedOutline !== null
+          ? [
+              {
+                path: outlineTarget,
+                data: encoder.encode(serializedOutline),
+              },
+            ]
+          : []),
         {
           path: path.join(root, "ledger.json"),
           data: encoder.encode(JSON.stringify(ledger, null, 2)),

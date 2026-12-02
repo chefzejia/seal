@@ -29,6 +29,14 @@ export interface OutlineSectionHint {
   startBlockIndex?: number;
 }
 
+export interface ReviewRequirementHint {
+  id: string;
+  kind?: string;
+  text: string;
+  quote?: string;
+  source?: { file: string; address: string };
+}
+
 export interface DraftOutlineHint {
   draft: string;
   blockOrder?: readonly string[];
@@ -159,17 +167,28 @@ export function reviewItems(
   reports: readonly DraftCheckReport[],
   blocks: ReadonlyMap<string, string> = new Map(),
   outlines: readonly DraftOutlineHint[] = [],
+  requirements: readonly ReviewRequirementHint[] = [],
 ): ReviewItem[] {
   const preparedOutlines = prepareOutlines(outlines);
+  const reqById = new Map(requirements.map((item) => [item.id, item]));
   const items: ReviewItem[] = [];
   for (const report of reports)
     for (const [code, issues] of Object.entries(report.results))
       for (const [index, raw] of issues.entries()) {
         const issue = record(raw),
           nodeId = text(issue.nodeId),
-          title = text(issue.title),
+          rawId = text(issue.id),
+          isReqCheck = code === "C12" || code === "C14",
+          reqHint = isReqCheck && rawId ? reqById.get(rawId) : undefined,
+          title =
+            text(issue.title) ||
+            (isReqCheck && rawId
+              ? reqHint?.kind
+                ? `${rawId} · ${reqHint.kind}`
+                : rawId
+              : ""),
           id =
-            text(issue.id) ||
+            rawId ||
             text(issue.name) ||
             (code === "C17" && nodeId
               ? `${nodeId}:${text(issue.kind)}:${text(issue.ref) || index}`
@@ -203,7 +222,7 @@ export function reviewItems(
             text(issue.after) ||
             text(issue.text) ||
             text(issue.hintText) ||
-            title;
+            (isReqCheck ? reqHint?.text ?? "" : title);
         const item: ReviewItem = {
           key: `${report.draft}:${code}:${id}`,
           draft: report.draft,
@@ -353,4 +372,123 @@ export function dirtyBuffers(
   return Object.values(buffers).some(
     (buffer) => buffer.original !== buffer.value,
   );
+}
+
+export const AI_FIXABLE_CHECK_CODES = [
+  "C02",
+  "C11",
+  "C12",
+  "C13",
+  "C14",
+  "C16",
+  "C17",
+] as const;
+
+export type AiFixableCheckCode = (typeof AI_FIXABLE_CHECK_CODES)[number];
+
+export interface AiContinuationSummary {
+  total: number;
+  items: Array<{ code: AiFixableCheckCode; count: number }>;
+  prompt: string;
+}
+
+const BUSY_SESSION_STATES = new Set([
+  "running",
+  "busy",
+  "streaming",
+  "working",
+  "pending",
+  "in_progress",
+  "thinking",
+  "executing",
+]);
+
+const DEFAULT_AI_FIXABLE_LABELS: Record<AiFixableCheckCode, string> = {
+  C02: "未处理的疑似空白",
+  C11: "日期异常",
+  C12: "要求覆盖缺口",
+  C13: "金额异常",
+  C14: "要求引文有误",
+  C16: "图片超出版面",
+  C17: "大纲一致性缺口",
+};
+
+/** Return true only when a host session entry clearly indicates active AI execution. */
+export function isSessionBusy(
+  entry: { status?: unknown; running?: unknown; busy?: unknown } | null | undefined,
+): boolean {
+  if (!entry) return false;
+  if (entry.running === true || entry.busy === true) return true;
+  if (typeof entry.status === "string") {
+    return BUSY_SESSION_STATES.has(entry.status.trim().toLowerCase());
+  }
+  return false;
+}
+
+/** Build an AI continuation summary and prompt when drafts exist and AI-fixable blocking issues remain. */
+export function buildAiContinuationSummary(
+  blockingCounts: Readonly<Record<string, number>> | null | undefined,
+  draftsCount: number,
+  labels?: Readonly<Record<string, string>>,
+): AiContinuationSummary | null {
+  if (!Number.isFinite(draftsCount) || draftsCount <= 0 || !blockingCounts) {
+    return null;
+  }
+  const items: Array<{ code: AiFixableCheckCode; count: number }> = [];
+  let total = 0;
+  for (const code of AI_FIXABLE_CHECK_CODES) {
+    const rawCount = blockingCounts[code];
+    if (typeof rawCount === "number" && Number.isFinite(rawCount) && rawCount > 0) {
+      items.push({ code, count: rawCount });
+      total += rawCount;
+    }
+  }
+  if (items.length === 0) return null;
+
+  const present = new Set(items.map((item) => item.code));
+  const summaryParts = items.map(
+    (item) =>
+      `${labels?.[item.code] ?? DEFAULT_AI_FIXABLE_LABELS[item.code]}（${item.code}）${item.count} 项`,
+  );
+  const steps: string[] = [
+    "1. 先调用 `seal_check` 查看上述阻断项的详细位置与原因；",
+  ];
+  if (present.has("C12")) {
+    steps.push(
+      "- 对于要求覆盖缺口（C12）：若草稿已有对应内容，直接调用 `seal_requirements(action=\"patch\")` 回写响应位置；若确属尚未响应，先补写对应内容并挂载所需证据后再回写位置。",
+    );
+  }
+  if (present.has("C02")) {
+    steps.push(
+      "- 对于未处理的疑似空白（C02）：用 `seal_doc_edit` 补充填写或用 `dismiss_hint` / `dismiss_hints` 显式处理。",
+    );
+  }
+  if (present.has("C17")) {
+    steps.push(
+      "- 对于大纲一致性缺口（C17）：对照 `seal_outline(action=\"get\")` 补齐缺失章节或绑定材料/渲染页。",
+    );
+  }
+  if (
+    present.has("C11") ||
+    present.has("C13") ||
+    present.has("C14") ||
+    present.has("C16")
+  ) {
+    steps.push(
+      "- 对于日期（C11）、金额（C13）、要求原文引文（C14）或图片版面（C16）问题：对照原文与检查提示逐项修正。",
+    );
+  }
+  steps.push(
+    "2. 修复完成后再次调用 `seal_check`，确认全部 AI 可处理项（C02/C11/C12/C13/C14/C16/C17）均已清零；不要擅自消除需要人拍板的待定项或原文改动项。",
+  );
+
+  return {
+    total,
+    items,
+    prompt: [
+      `当前草稿仍存在 ${total} 项应由 AI 处理的阻断问题：${summaryParts.join("、")}。`,
+      "请立即继续补完以下内容，不要仅作文字说明：",
+      ...steps,
+    ].join("\n"),
+  };
 }

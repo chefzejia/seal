@@ -634,6 +634,33 @@ export function buildOutlineRevisionPrompt(
   ].join("\n");
 }
 
+/** Build a concise chat prompt asking AI to place a mandatory KB entry into the right outline section. */
+export function buildMandatoryKbMountPrompt(
+  item: MandatoryKbStatusItem,
+  options?: { projectName?: string },
+): string {
+  const projectPrefix = options?.projectName?.trim()
+    ? `项目「${options.projectName.trim()}」的`
+    : "当前项目的";
+  const kindText =
+    item.kind === "material"
+      ? item.policy.reuseMode === "verbatim"
+        ? "写作素材（原文照搬）"
+        : "写作素材"
+      : "企业资料 / 证照记录";
+  const applyWhenText = item.policy.applyWhen?.trim()
+    ? `；适用条件：${item.policy.applyWhen.trim()}`
+    : "";
+  return [
+    `请协助将${projectPrefix}知识库必放条目挂载到合适的编制大纲章节（仅更新大纲，不要在人确认前提取分册或生成草稿）。`,
+    `必放条目：「${item.title}」（编号：${item.id}，类型：${kindText}${applyWhenText}）`,
+    "执行步骤：",
+    "1. 先调用 `seal_outline(action=\"get\")` 查看最新编制大纲；",
+    `2. 判断该条目最适合放进哪个启用章节，用 \`seal_outline(action="patch")\` 或 \`save\` 为该章节绑定 \`evidence: [{ source: "kb", ref: "${item.id}" }]\`（如无合适现有章节，可在非锁定区域新增对应章节节点；严禁修改已锁定固定格式节点的标题、分册或类型）；`,
+    "3. 完成后简短回复用户说明已将该条放进哪个章节，方便用户核对并确认大纲。",
+  ].join("\n");
+}
+
 /** Generate a unique valid outline node ID not colliding with existingIds. */
 export function createOutlineNodeId(
   existingIds: ReadonlySet<string>,

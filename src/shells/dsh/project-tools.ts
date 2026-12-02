@@ -656,7 +656,11 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           spec: {
             type: "json",
             description:
-              "action=save 必填，排版规范 JSON 对象（含 body、headings['1'..'6']、list、table、image.defaultAlignment 与 sourceNote；严格白名单校验，支持 JSON 对象或 JSON 字符串）。",
+              'action=save 必填，排版规范 JSON 对象（支持 JSON 对象或 JSON 字符串；严格白名单校验，禁止未列字段）。允许顶层字段：format（可选 "seal-typography-1"）、sourceNote（来源说明）、body（正文段落）、headings（对象，键为 "1".."6"）、list（列表段落）、table、image。' +
+              '段落/标题/列表字段（body、headings["1".."6"]、list）：文字字段 eastAsiaFont、asciiFont、fontSizePt（5..72）、bold、italic、color（6位十六进制如 "1F4E79"）；段落字段 alignment（仅 "left"|"center"|"right"|"both"，禁止用 "justify"）、spaceBeforePt（0..120）、spaceAfterPt（0..120）、lineRule（"auto"|"exact"|"atLeast"，设置时必传 lineSpacing）、lineSpacing（auto 为 0.8..4.0 倍距；exact/atLeast 为 6..120 磅）、firstLineIndentChars（0..8）、keepNext（布尔）。' +
+              'table 字段：body（文字字段 + alignment/lineRule/lineSpacing）、header（文字字段 + alignment + fillColor 6位十六进制）、borderColor（"auto" 或 6位十六进制）、borderSizeEighthPt（2..24 整数，4 表示 0.5pt）、cellPaddingVerticalPt（0..24）、cellPaddingHorizontalPt（0..36）。' +
+              'image 字段：defaultAlignment（"left"|"center"|"right"）。' +
+              '示例：{"body":{"eastAsiaFont":"宋体","asciiFont":"Times New Roman","fontSizePt":12,"alignment":"both","lineRule":"exact","lineSpacing":22,"firstLineIndentChars":2},"headings":{"1":{"eastAsiaFont":"黑体","fontSizePt":16,"bold":true,"keepNext":true},"2":{"eastAsiaFont":"黑体","fontSizePt":14,"bold":true}},"table":{"header":{"bold":true,"fillColor":"E8EEF5"},"body":{"fontSizePt":10.5},"borderColor":"000000","borderSizeEighthPt":4},"image":{"defaultAlignment":"center"},"sourceNote":"招标文件要求宋体小四、固定行距22磅"}',
           },
         },
         output,
