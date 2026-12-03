@@ -14,10 +14,18 @@ import { serializedProject } from "../cli/project-operations.js";
 import { runKnowledgeBase } from "../cli/kb.js";
 import { KnowledgeBase } from "../../core/kb/index.js";
 import type {
+  KbEntry,
   KbInclusionPolicy,
   KbKind,
   KbReuseMode,
 } from "../../core/kb/types.js";
+import type { BidLedger } from "../../core/bid/project.js";
+import {
+  ALLOWED_OUTLINE_MATERIAL_EXTS,
+  BASIC_IMAGE_EXTS,
+  DOCUMENT_ASSET_MIMES,
+  OUTLINE_MATERIAL_MIMES,
+} from "../shell-shared.js";
 import {
   assertKnowledgeBaseTree,
   knowledgeBasesRoot,
@@ -210,49 +218,6 @@ async function readBinding(root: string): Promise<unknown> {
     return { error: "会话关联文件无法读取，请重新关联" };
   }
 }
-
-const OUTLINE_MATERIAL_MIMES: Record<string, string> = {
-  ".png": "image/png",
-  ".jpg": "image/jpeg",
-  ".jpeg": "image/jpeg",
-  ".webp": "image/webp",
-  ".bmp": "image/bmp",
-  ".tif": "image/tiff",
-  ".tiff": "image/tiff",
-  ".gif": "image/gif",
-  ".svg": "image/svg+xml",
-  ".pdf": "application/pdf",
-  ".docx":
-    "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-  ".txt": "text/plain; charset=utf-8",
-  ".md": "text/markdown; charset=utf-8",
-};
-
-const ALLOWED_OUTLINE_MATERIAL_EXTS = new Set([
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".webp",
-  ".bmp",
-  ".tif",
-  ".tiff",
-  ".gif",
-  ".pdf",
-  ".docx",
-  ".txt",
-  ".md",
-]);
-
-const OUTLINE_IMAGE_EXTS = new Set([
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".webp",
-  ".bmp",
-  ".tif",
-  ".tiff",
-  ".gif",
-]);
 
 export const OUTLINE_PDF_MAX_PAGES = 200;
 
@@ -515,14 +480,13 @@ export class WorkbenchHost {
         const metadata = await kb.metadata(id),
           subject = await kb.get(id, "subject"),
           health = await kb.health(id, date, { checkImages: "none" }),
-          materials = await this.listVaultMaterials(kb, id),
           pendingBatches = await kb.listPendingBatches(id);
         vaults.push({
           ...metadata,
           creditCode: subject.fields.creditCode,
           ...summarizeVaultOverview({
             records: health.records,
-            materials,
+            materials: health.materials ?? [],
             issues: health.issues,
             subject,
             pendingBatches,
@@ -818,17 +782,7 @@ export class WorkbenchHost {
         },
         snapshot.secret,
       );
-      await sealLedger(ledger, root, snapshot.secret);
-      await this.host.writeFiles!([
-        {
-          path: path.join(root, "ledger.json"),
-          data: encoder.encode(JSON.stringify(ledger, null, 2)),
-        },
-        {
-          path: snapshot.anchor.path,
-          data: encoder.encode(JSON.stringify(ledger.integrity)),
-        },
-      ]);
+      await this.persistSealedLedger(root, snapshot.anchor.path, ledger, snapshot.secret);
       return { saved: true, id: requirement.id, draft, address };
     });
   }
@@ -999,17 +953,7 @@ export class WorkbenchHost {
               cache,
             );
       }
-      await sealLedger(ledger, root, snapshot.secret);
-      await this.host.writeFiles!([
-        {
-          path: path.join(root, "ledger.json"),
-          data: encoder.encode(JSON.stringify(ledger, null, 2)),
-        },
-        {
-          path: snapshot.anchor.path,
-          data: encoder.encode(JSON.stringify(ledger.integrity)),
-        },
-      ]);
+      await this.persistSealedLedger(root, snapshot.anchor.path, ledger, snapshot.secret);
       return { saved: true, processed: selected.length };
     });
   }
@@ -1387,12 +1331,7 @@ export class WorkbenchHost {
         "outline",
       );
       const uuid = randomUUID();
-      const base =
-        path
-          .basename(rawFilePath, ext)
-          .replace(/[^\p{L}\p{N}_-]+/gu, "_")
-          .replace(/^_+|_+$/g, "")
-          .slice(0, 60) || "material";
+      const base = this.sanitizeMaterialBaseName(rawFilePath);
       const relRef = `materials/outline/${uuid}-${base}${ext}`;
       const copiedPath = path.join(outlineDir, `${uuid}-${base}${ext}`);
       const pagesDirName = `${uuid}-pages`;
@@ -1403,7 +1342,7 @@ export class WorkbenchHost {
 
       let renderedPages: string[] | undefined;
       try {
-        if (OUTLINE_IMAGE_EXTS.has(ext)) {
+        if (BASIC_IMAGE_EXTS.has(ext)) {
           if (!this.host.validateImage) {
             throw new Error("宿主不支持图片校验能力");
           }
@@ -1475,94 +1414,28 @@ export class WorkbenchHost {
           if (!vaultId) {
             throw new Error("当前项目未关联企业知识库，无法同步存入知识库");
           }
-          const kbRoot = knowledgeBasesRoot();
-          assertKnowledgeBaseTree(kbRoot);
-          const kbTitle =
-            typeof input.kbTitle === "string" && input.kbTitle.trim()
-              ? input.kbTitle.trim()
-              : label;
-          const kbType =
-            typeof input.kbType === "string" && input.kbType.trim()
-              ? input.kbType.trim()
-              : "其他";
-          const kbValidUntil =
-            typeof input.kbValidUntil === "string"
-              ? input.kbValidUntil.trim()
-              : "";
-          const kbHolderInput =
-            typeof input.kbHolder === "string" && input.kbHolder.trim()
-              ? input.kbHolder.trim()
-              : "";
-          const kbTextBody =
-            ext === ".txt" || ext === ".md"
-              ? new TextDecoder("utf-8", { fatal: true }).decode(sourceBytes)
-              : "";
-
-          const createdRecord = await serializedKnowledgeBase(
-            kbRoot,
-            async () => {
-              const kb = new KnowledgeBase(this.host, kbRoot);
-              const subject = await kb.get(vaultId, "subject");
-              const holder =
-                kbHolderInput ||
-                (typeof subject.fields.legalName === "string"
-                  ? subject.fields.legalName.trim()
-                  : "");
-              const fields: Record<string, string> = {
-                type: kbType,
-                title: kbTitle,
-                ...(kbValidUntil ? { validUntil: kbValidUntil } : {}),
-                ...(holder ? { holder } : {}),
-              };
-              const created = await kb.save(vaultId, {
-                action: "create",
-                kind: "record",
-                fields,
-                body: kbTextBody,
-              });
-              try {
-                if (renderedPages && renderedPages.length > 0) {
-                  for (let i = 0; i < renderedPages.length; i++) {
-                    const pageAbs = path.join(physicalRoot, renderedPages[i]);
-                    const pageBytes = new Uint8Array(
-                      await fs.readFile(pageAbs),
-                    );
-                    await kb.save(vaultId, {
-                      action: "attach_file",
-                      kind: "record",
-                      id: created.id,
-                      file: {
-                        fileName: `${base}-p${i + 1}.png`,
-                        bytes: pageBytes,
-                      },
-                    });
-                  }
-                }
-                await kb.save(vaultId, {
-                  action: "attach_file",
-                  kind: "record",
-                  id: created.id,
-                  file: {
-                    fileName: `${base}${ext}`,
-                    bytes: sourceBytes,
-                  },
-                });
-                return await kb.verify(vaultId, "record", created.id, []);
-              } catch (kbError) {
-                await kb
-                  .deleteEntry(vaultId, "record", created.id, "human")
-                  .catch(() => {});
-                throw kbError;
-              }
-            },
-          );
-          syncedKbId = createdRecord.id;
-          syncedKbRoot = kbRoot;
+          const pageBuffers: Uint8Array[] = [];
+          for (const relPage of renderedPages ?? []) {
+            pageBuffers.push(
+              new Uint8Array(await fs.readFile(path.join(physicalRoot, relPage))),
+            );
+          }
+          const created = await this.createVerifiedKbRecordFromMaterial({
+            vaultId,
+            input,
+            defaultTitle: label,
+            base,
+            ext,
+            sourceBytes,
+            pageBuffers,
+          });
+          syncedKbId = created.record.id;
+          syncedKbRoot = created.kbRoot;
           syncedVaultId = vaultId;
           binding = {
             source: "kb",
-            ref: createdRecord.id,
-            label: kbTitle,
+            ref: created.record.id,
+            label: created.kbTitle,
           };
         }
 
@@ -1585,14 +1458,11 @@ export class WorkbenchHost {
             );
           } catch (outlineError) {
             if (syncedKbId && syncedKbRoot && syncedVaultId) {
-              await serializedKnowledgeBase(syncedKbRoot, async () => {
-                await new KnowledgeBase(this.host, syncedKbRoot!).deleteEntry(
-                  syncedVaultId!,
-                  "record",
-                  syncedKbId!,
-                  "human",
-                );
-              }).catch(() => {});
+              await this.rollbackKbRecordBestEffort(
+                syncedKbRoot,
+                syncedVaultId,
+                syncedKbId,
+              );
             }
             throw outlineError;
           }
@@ -1691,31 +1561,9 @@ export class WorkbenchHost {
       }
       const sourceBytes = new Uint8Array(await fs.readFile(absTarget));
       const ext = path.extname(materialRef).toLowerCase();
-      const base =
-        path
-          .basename(materialRef, ext)
-          .replace(/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/i, "")
-          .replace(/[^\p{L}\p{N}_-]+/gu, "_")
-          .replace(/^_+|_+$/g, "")
-          .slice(0, 60) || "material";
-      const kbTitle =
-        typeof input.kbTitle === "string" && input.kbTitle.trim()
-          ? input.kbTitle.trim()
-          : existingBinding.label || node.title || path.basename(materialRef);
-      const kbType =
-        typeof input.kbType === "string" && input.kbType.trim()
-          ? input.kbType.trim()
-          : "其他";
-      const kbValidUntil =
-        typeof input.kbValidUntil === "string" ? input.kbValidUntil.trim() : "";
-      const kbHolderInput =
-        typeof input.kbHolder === "string" && input.kbHolder.trim()
-          ? input.kbHolder.trim()
-          : "";
-      const kbTextBody =
-        ext === ".txt" || ext === ".md"
-          ? new TextDecoder("utf-8", { fatal: true }).decode(sourceBytes)
-          : "";
+      const base = this.sanitizeMaterialBaseName(materialRef, true);
+      const defaultTitle =
+        existingBinding.label || node.title || path.basename(materialRef);
 
       const pageBuffers: Uint8Array[] = [];
       for (const pageRef of existingBinding.renderedPages ?? []) {
@@ -1729,55 +1577,18 @@ export class WorkbenchHost {
         pageBuffers.push(new Uint8Array(await fs.readFile(absPage)));
       }
 
-      const kbRoot = knowledgeBasesRoot();
-      assertKnowledgeBaseTree(kbRoot);
-      const createdRecord = await serializedKnowledgeBase(kbRoot, async () => {
-        const kb = new KnowledgeBase(this.host, kbRoot);
-        const subject = await kb.get(vaultId, "subject");
-        const holder =
-          kbHolderInput ||
-          (typeof subject.fields.legalName === "string"
-            ? subject.fields.legalName.trim()
-            : "");
-        const created = await kb.save(vaultId, {
-          action: "create",
-          kind: "record",
-          fields: {
-            type: kbType,
-            title: kbTitle,
-            ...(kbValidUntil ? { validUntil: kbValidUntil } : {}),
-            ...(holder ? { holder } : {}),
-          },
-          body: kbTextBody,
-        });
-        try {
-          for (let i = 0; i < pageBuffers.length; i++) {
-            await kb.save(vaultId, {
-              action: "attach_file",
-              kind: "record",
-              id: created.id,
-              file: {
-                fileName: `${base}-p${i + 1}.png`,
-                bytes: pageBuffers[i],
-              },
-            });
-          }
-          await kb.save(vaultId, {
-            action: "attach_file",
-            kind: "record",
-            id: created.id,
-            file: {
-              fileName: `${base}${ext}`,
-              bytes: sourceBytes,
-            },
-          });
-          return await kb.verify(vaultId, "record", created.id, []);
-        } catch (kbError) {
-          await kb
-            .deleteEntry(vaultId, "record", created.id, "human")
-            .catch(() => {});
-          throw kbError;
-        }
+      const {
+        kbRoot,
+        record: createdRecord,
+        kbTitle,
+      } = await this.createVerifiedKbRecordFromMaterial({
+        vaultId,
+        input,
+        defaultTitle,
+        base,
+        ext,
+        sourceBytes,
+        pageBuffers,
       });
 
       const nextNodes = snapshot.outline.outline.nodes.map((item) => {
@@ -1804,14 +1615,11 @@ export class WorkbenchHost {
           updatedBy: "human",
         });
       } catch (outlineError) {
-        await serializedKnowledgeBase(kbRoot, async () => {
-          await new KnowledgeBase(this.host, kbRoot).deleteEntry(
-            vaultId,
-            "record",
-            createdRecord.id,
-            "human",
-          );
-        }).catch(() => {});
+        await this.rollbackKbRecordBestEffort(
+          kbRoot,
+          vaultId,
+          createdRecord.id,
+        );
         throw outlineError;
       }
       const refreshed = await this.readOutlineGetUnlocked(root, id);
@@ -1874,17 +1682,7 @@ export class WorkbenchHost {
         snapshot.secret,
         confirmedAt,
       );
-      await sealLedger(ledger, root, snapshot.secret);
-      await this.host.writeFiles!([
-        {
-          path: path.join(root, "ledger.json"),
-          data: encoder.encode(JSON.stringify(ledger, null, 2)),
-        },
-        {
-          path: snapshot.anchor.path,
-          data: encoder.encode(JSON.stringify(ledger.integrity)),
-        },
-      ]);
+      await this.persistSealedLedger(root, snapshot.anchor.path, ledger, snapshot.secret);
       const vaultName = await this.resolveVaultName(snapshot.project.vaultId);
       const prompt = buildOutlineExecutionPrompt(
         {
@@ -2075,25 +1873,15 @@ export class WorkbenchHost {
         snapshot.secret,
         nowIso,
       );
-      await sealLedger(ledger, root, snapshot.secret);
-      await this.host.writeFiles!([
-        ...(serializedOutline !== null
-          ? [
-              {
-                path: outlineTarget,
-                data: encoder.encode(serializedOutline),
-              },
-            ]
-          : []),
-        {
-          path: path.join(root, "ledger.json"),
-          data: encoder.encode(JSON.stringify(ledger, null, 2)),
-        },
-        {
-          path: snapshot.anchor.path,
-          data: encoder.encode(JSON.stringify(ledger.integrity)),
-        },
-      ]);
+      await this.persistSealedLedger(
+        root,
+        snapshot.anchor.path,
+        ledger,
+        snapshot.secret,
+        serializedOutline !== null
+          ? [{ path: outlineTarget, data: encoder.encode(serializedOutline) }]
+          : [],
+      );
       return this.readOutlineGetUnlocked(root, id);
     });
   }
@@ -2136,38 +1924,146 @@ export class WorkbenchHost {
       if (!restored) {
         throw new Error("该条目当前未被排除");
       }
-      await sealLedger(ledger, root, snapshot.secret);
-      await this.host.writeFiles!([
-        {
-          path: path.join(root, "ledger.json"),
-          data: encoder.encode(JSON.stringify(ledger, null, 2)),
-        },
-        {
-          path: snapshot.anchor.path,
-          data: encoder.encode(JSON.stringify(ledger.integrity)),
-        },
-      ]);
+      await this.persistSealedLedger(root, snapshot.anchor.path, ledger, snapshot.secret);
       return this.readOutlineGetUnlocked(root, id);
     });
   }
 
-  private async listVaultMaterials(kb: KnowledgeBase, vaultId: string) {
-    if (!this.host.listFiles) throw new Error("宿主资料枚举能力不可用");
-    const materialsDir = path.join(kb.vaultRoot(vaultId), "materials");
-    if (!(await this.host.stat(materialsDir)).isDirectory) return [];
-    const files = (await this.host.listFiles(materialsDir))
-      .filter((file) => /^[^/]+\.md$/.test(file))
-      .sort();
-    const materials = [];
-    for (const file of files) {
-      const id = file.slice(0, -3);
-      try {
-        materials.push(await kb.get(vaultId, "material", id));
-      } catch {
-        /* Malformed material entries are reported in health.issues as entry_malformed. */
-      }
+  private async persistSealedLedger(
+    root: string,
+    anchorPath: string,
+    ledger: BidLedger,
+    secret: Uint8Array,
+    extraFiles: Array<{ path: string; data: Uint8Array }> = [],
+  ): Promise<void> {
+    await sealLedger(ledger, root, secret);
+    await this.host.writeFiles!([
+      ...extraFiles,
+      {
+        path: path.join(root, "ledger.json"),
+        data: encoder.encode(JSON.stringify(ledger, null, 2)),
+      },
+      {
+        path: anchorPath,
+        data: encoder.encode(JSON.stringify(ledger.integrity)),
+      },
+    ]);
+  }
+
+  private sanitizeMaterialBaseName(name: string, stripUuidPrefix = false): string {
+    const ext = path.extname(name);
+    let stem = path.basename(name, ext);
+    if (stripUuidPrefix) {
+      stem = stem.replace(
+        /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}-/i,
+        "",
+      );
     }
-    return materials;
+    return (
+      stem
+        .replace(/[^\p{L}\p{N}_-]+/gu, "_")
+        .replace(/^_+|_+$/g, "")
+        .slice(0, 60) || "material"
+    );
+  }
+
+  private async createVerifiedKbRecordFromMaterial(params: {
+    vaultId: string;
+    input: Record<string, unknown>;
+    defaultTitle: string;
+    base: string;
+    ext: string;
+    sourceBytes: Uint8Array;
+    pageBuffers: readonly Uint8Array[];
+  }): Promise<{ kbRoot: string; record: KbEntry; kbTitle: string }> {
+    const kbRoot = knowledgeBasesRoot();
+    assertKnowledgeBaseTree(kbRoot);
+    const kbTitle =
+      typeof params.input.kbTitle === "string" && params.input.kbTitle.trim()
+        ? params.input.kbTitle.trim()
+        : params.defaultTitle;
+    const kbType =
+      typeof params.input.kbType === "string" && params.input.kbType.trim()
+        ? params.input.kbType.trim()
+        : "其他";
+    const kbValidUntil =
+      typeof params.input.kbValidUntil === "string"
+        ? params.input.kbValidUntil.trim()
+        : "";
+    const kbHolderInput =
+      typeof params.input.kbHolder === "string" && params.input.kbHolder.trim()
+        ? params.input.kbHolder.trim()
+        : "";
+    const kbTextBody =
+      params.ext === ".txt" || params.ext === ".md"
+        ? new TextDecoder("utf-8", { fatal: true }).decode(params.sourceBytes)
+        : "";
+
+    const record = await serializedKnowledgeBase(kbRoot, async () => {
+      const kb = new KnowledgeBase(this.host, kbRoot);
+      const subject = await kb.get(params.vaultId, "subject");
+      const holder =
+        kbHolderInput ||
+        (typeof subject.fields.legalName === "string"
+          ? subject.fields.legalName.trim()
+          : "");
+      const fields: Record<string, string> = {
+        type: kbType,
+        title: kbTitle,
+        ...(kbValidUntil ? { validUntil: kbValidUntil } : {}),
+        ...(holder ? { holder } : {}),
+      };
+      const created = await kb.save(params.vaultId, {
+        action: "create",
+        kind: "record",
+        fields,
+        body: kbTextBody,
+      });
+      try {
+        for (let i = 0; i < params.pageBuffers.length; i++) {
+          await kb.save(params.vaultId, {
+            action: "attach_file",
+            kind: "record",
+            id: created.id,
+            file: {
+              fileName: `${params.base}-p${i + 1}.png`,
+              bytes: params.pageBuffers[i],
+            },
+          });
+        }
+        await kb.save(params.vaultId, {
+          action: "attach_file",
+          kind: "record",
+          id: created.id,
+          file: {
+            fileName: `${params.base}${params.ext}`,
+            bytes: params.sourceBytes,
+          },
+        });
+        return await kb.verify(params.vaultId, "record", created.id, []);
+      } catch (kbError) {
+        await kb
+          .deleteEntry(params.vaultId, "record", created.id, "human")
+          .catch(() => {});
+        throw kbError;
+      }
+    });
+    return { kbRoot, record, kbTitle };
+  }
+
+  private async rollbackKbRecordBestEffort(
+    kbRoot: string,
+    vaultId: string,
+    recordId: string,
+  ): Promise<void> {
+    await serializedKnowledgeBase(kbRoot, async () => {
+      await new KnowledgeBase(this.host, kbRoot).deleteEntry(
+        vaultId,
+        "record",
+        recordId,
+        "human",
+      );
+    }).catch(() => {});
   }
 
   async kb(input: Record<string, unknown>) {
@@ -2188,13 +2084,12 @@ export class WorkbenchHost {
           new Date().toISOString().slice(0, 10),
           { checkImages: "existence" },
         ),
-        materials = await this.listVaultMaterials(kb, vaultId),
         pendingBatches = await kb.listPendingBatches(vaultId);
       return {
         root: kb.vaultRoot(vaultId),
         ...buildKnowledgeCatalog({
           records: health.records,
-          materials,
+          materials: health.materials ?? [],
           issues: health.issues,
           pendingBatches,
           kind:
@@ -2598,23 +2493,12 @@ export class WorkbenchHost {
     )
       throw new Error("原件路径无效");
     const file = await regular(path.join(kb.vaultRoot(vaultId), relative));
-    const types: Record<string, string> = {
-      ".png": "image/png",
-      ".jpg": "image/jpeg",
-      ".jpeg": "image/jpeg",
-      ".gif": "image/gif",
-      ".bmp": "image/bmp",
-      ".tif": "image/tiff",
-      ".tiff": "image/tiff",
-      ".svg": "image/svg+xml",
-      ".webp": "image/webp",
-      ".pdf": "application/pdf",
-    };
     return {
       bytes: await fs.readFile(file),
       name: path.basename(file),
       type:
-        types[path.extname(file).toLowerCase()] ?? "application/octet-stream",
+        DOCUMENT_ASSET_MIMES[path.extname(file).toLowerCase()] ??
+        "application/octet-stream",
     };
   }
 }

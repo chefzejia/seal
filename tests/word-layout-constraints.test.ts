@@ -44,7 +44,7 @@ for(const item of constraintCases)for(const route of paths)test(`constraint ${it
 
 test('fixed rows account for multiple pictures and zero capacity remains a reportable draft',async()=>{
   const base=await packageDocument(constraintTable(flowParagraph('定位'),{rule:'exact',height:4000}));
-  const output=await editTextDocument(base,[{op:'insert',at:'t:0/r:0/c:0/p:0',position:'after',markdown:'![一](a.png)\n\n![二](b.png)',images:[await long,await long],pendingImages:true}]);
+  const output=await editTextDocument(base,[{op:'insert',at:'t:0/r:0/c:0/p:0',position:'after',markdown:'![一](a.png)\n\n![二](b.png)',images:[await long,await long],imageCaptions:['持证方：测试单位一','持证方：测试单位二']}]);
   const xml=await xmlOf(output);assert.deepEqual(auditImageLayout(xml),[]);
   const sizes=[...xml.matchAll(/<wp:extent cx="(\d+)" cy="(\d+)"/g)];assert.equal(sizes.length,2);
   assert.ok(sizes.reduce((sum,item)=>sum+Number(item[2]),0)<4000*635);

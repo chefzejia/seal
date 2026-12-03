@@ -145,15 +145,13 @@ export const clientStyle = `
   opacity: 0.45;
   cursor: not-allowed;
 }
-.seal-ui .seal-btn-primary,
-.seal-ui .seal-primary {
+.seal-ui .seal-btn-primary {
   background: var(--dsw-alias-state-business-primary);
   border-color: var(--dsw-alias-state-business-primary);
   color: var(--dsw-alias-bg-base);
   font-weight: 500;
 }
-.seal-ui .seal-btn-primary:hover:not(:disabled),
-.seal-ui .seal-primary:hover:not(:disabled) {
+.seal-ui .seal-btn-primary:hover:not(:disabled) {
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 86%, var(--dsw-alias-label-primary));
   border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 86%, var(--dsw-alias-label-primary));
   color: var(--dsw-alias-bg-base);
@@ -664,10 +662,6 @@ export const clientStyle = `
   background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 8%, var(--dsw-alias-bg-base));
   box-shadow: 0 0 0 1px color-mix(in srgb, var(--dsw-alias-state-business-primary) 26%, transparent);
 }
-.seal-detail-panel {
-  scroll-margin-top: 16px;
-  min-width: 0;
-}
 .seal-detail-card {
   background: var(--dsw-alias-bg-base);
   border: 1.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3));
@@ -778,11 +772,6 @@ export const clientStyle = `
 }
 .seal-fields dt {
   color: var(--dsw-alias-label-secondary);
-}
-.seal-ui .seal-code {
-  font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
-  font-size: 12px;
-  overflow-wrap: anywhere;
 }
 .seal-section-bar {
   display: flex;

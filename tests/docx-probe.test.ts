@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { readZip, writeZip } from '../src/core/docx/zip.js';
-import { probeDocx } from '../src/shells/dsh/docx-probe.js';
+import { validatePackageStructure } from '../src/core/docx/package-structure.js';
 import { workflowTemplate } from './fixtures/workflow-template.js';
 
-test('template probe rejects malformed document XML and accepts legal entity references', async () => {
+test('template structure check rejects malformed document XML and accepts legal entity references', async () => {
   const entries = await readZip(await workflowTemplate());
   const original = new TextDecoder().decode(entries.get('word/document.xml'));
   assert.match(original, /投标人名称/);
@@ -20,8 +20,8 @@ test('template probe rejects malformed document XML and accepts legal entity ref
   ];
   for (const [name, xml] of malformed) {
     const bytes = await encode(xml);
-    assert.throws(() => probeDocx(bytes), /Word 文件损坏或无法读取/, name);
+    await assert.rejects(() => validatePackageStructure(bytes), name);
   }
-  probeDocx(await encode(original));
-  probeDocx(await encode(original.replace('投标人名称', '&lt; &amp; &gt; &apos; &quot; &#65; &#x1F600;')));
+  await validatePackageStructure(await encode(original));
+  await validatePackageStructure(await encode(original.replace('投标人名称', '&lt; &amp; &gt; &apos; &quot; &#65; &#x1F600;')));
 });

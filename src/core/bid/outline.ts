@@ -3512,7 +3512,7 @@ type LoadDraftVolumeResult =
     };
 
 function normalizeVerbatimParagraphText(text: string): string {
-  return text.replace(/\r\n/g, "\n").replace(/^（图片待核对\d*）\n?/, "");
+  return text.replace(/\r\n/g, "\n");
 }
 
 function isCopyRangeActiveInProfile(

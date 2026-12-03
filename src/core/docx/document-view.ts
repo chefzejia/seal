@@ -33,13 +33,6 @@ export function bodyBlocks(documentXml: string): ViewBlock[] {
   return result;
 }
 
-export function searchBody(documentXml: string, query: string, offset = 0, limit = 30): { blocks: ViewBlock[]; next: number | null } {
-  if (!query) throw new Error('搜索内容不能为空');
-  if (!Number.isSafeInteger(offset) || offset < 0 || !Number.isSafeInteger(limit) || limit < 1 || limit > 100) throw new Error('搜索分页参数无效');
-  const matches = bodyBlocks(documentXml).filter(block => block.text.includes(query));
-  return { blocks: matches.slice(offset, offset + limit), next: offset + limit < matches.length ? offset + limit : null };
-}
-
 export { bodyViewNodes } from './body-structure.js';
 export type { BodyViewNode } from './body-structure.js';
 export interface ViewHint extends Omit<BlankHint, 'kind'> { kind: BlankHint['kind'] | 'emptyCell' | 'underlinedSpace'; }

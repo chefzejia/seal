@@ -34,10 +34,6 @@ export function addContentTypeOverride(xml: string, partName: string, mime: stri
 
 export type ImageAlignment = 'left' | 'center' | 'right';
 
-export function pendingImageLabel(index?: number): string {
-  return `（图片待核对${index === undefined ? '' : index + 1}）`;
-}
-
 export function imageParagraph(drawing: string, label = '', pending = false, seal?: { name: string; id: number }, captioned = false, alignment: ImageAlignment = 'left'): string {
   if (alignment !== 'left' && alignment !== 'center' && alignment !== 'right') {
     throw new Error('图片对齐方式必须为 left、center 或 right');

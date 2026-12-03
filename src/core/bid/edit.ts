@@ -1060,7 +1060,6 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           sourceDocx: resolvedCopy!.sourceDocxBytes,
           sourceRange: resolvedCopy!.sourceRange,
           ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}),
-          pendingImages: false,
           copySeal,
         });
         continue;
@@ -1111,7 +1110,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         copySeal = { name: `_Seal_C_${copyId}`, id: nextBookmark++ };
       }
       insertionBlocks.set(operation, parseDocumentBody(`<w:document><w:body>${content}</w:body></w:document>`).blocks);
-      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: effectiveMarkdown, ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}), yellow: false, pendingImages: false, images: effectiveImages, imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals, ...(copySeal ? { copySeal } : {}) }); continue;
+      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: effectiveMarkdown, ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}), yellow: false, images: effectiveImages, imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals, ...(copySeal ? { copySeal } : {}) }); continue;
     }
     if (operation.op === 'insert_rows') {
       if (reasons.length) inserted.set(operation, reasons);

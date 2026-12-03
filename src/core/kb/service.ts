@@ -4,7 +4,6 @@ import { sha256Hex } from '../docx/zip.js';
 import { isValidCreditCode } from './credit-code.js';
 import { parseEntry, serializeEntry } from './markdown.js';
 import {
-  ingestMasterDocuments,
   ingestMaterials,
   type IngestMaterialItem,
   type IngestMaterialsReport,
@@ -1139,18 +1138,6 @@ export class KnowledgeBase {
     if (candidates.length !== 1) throw new Error('入库候选不存在或编号不唯一');
     const raw = parseEntry(await this.host.readText(this.host.joinPath(this.vaultRoot(vaultId), 'inbox', candidates[0])));
     return { id, kind: 'material', fields: raw.fields, body: raw.body, verified: false, verifiedFields: [], issues: [] };
-  }
-
-  async ingest(vaultId: string, sourcePaths: readonly string[], originalSourcePaths: readonly string[], stagingRoot: string) {
-    await this.metadata(vaultId);
-    if (!this.host.writeFiles) throw new Error('宿主不支持原子写入知识库入库日志');
-    return ingestMasterDocuments({
-      host: this.host, vaultRoot: this.vaultRoot(vaultId), sourcePaths, originalSourcePaths, stagingRoot,
-      commit: async report => {
-        const { batchId, sourceCount, candidateCount, imageCount } = report;
-        await this.appendLog(vaultId, 'agent', `batch:${batchId}`, 'ingest', json({ sourceCount, candidateCount, imageCount }), []);
-      },
-    });
   }
 
   async ingestMaterials(

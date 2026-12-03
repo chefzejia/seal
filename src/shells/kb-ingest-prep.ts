@@ -3,20 +3,7 @@ import path from 'node:path';
 import type { HostPort } from '../core/host.js';
 import type { IngestMaterialItem, IngestSkippedItem } from '../core/kb/ingest.js';
 import { assertOutputIsolation } from './output-isolation.js';
-
-const IMAGE_MIME_BY_EXTENSION: Readonly<Record<string, string>> = {
-  '.png': 'image/png',
-  '.jpg': 'image/jpeg',
-  '.jpeg': 'image/jpeg',
-  '.gif': 'image/gif',
-  '.bmp': 'image/bmp',
-  '.tif': 'image/tiff',
-  '.tiff': 'image/tiff',
-  '.svg': 'image/svg+xml',
-  '.wmf': 'image/x-wmf',
-  '.emf': 'image/x-emf',
-  '.webp': 'image/webp',
-};
+import { VECTOR_AND_IMAGE_MIMES } from './shell-shared.js';
 
 interface DiscoveredFile {
   path: string;
@@ -127,12 +114,12 @@ export async function prepareKbIngestInputs(input: {
       items.push({ kind: 'docx', sourcePath: converted, originalPath: entry.path });
     } else if (ext === '.pdf') {
       items.push({ kind: 'pdf', sourcePath: entry.path, originalPath: entry.path });
-    } else if (ext in IMAGE_MIME_BY_EXTENSION) {
+    } else if (ext in VECTOR_AND_IMAGE_MIMES) {
       items.push({
         kind: 'image',
         sourcePath: entry.path,
         originalPath: entry.path,
-        mime: IMAGE_MIME_BY_EXTENSION[ext],
+        mime: VECTOR_AND_IMAGE_MIMES[ext],
       });
     } else if (ext === '.xlsx') {
       items.push({ kind: 'xlsx', sourcePath: entry.path, originalPath: entry.path });

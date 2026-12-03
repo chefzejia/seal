@@ -4,7 +4,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { writeZip } from '../src/core/docx/zip.js';
-import { ingestMasterDocuments } from '../src/core/kb/ingest.js';
+import { ingestMaterials } from '../src/core/kb/ingest.js';
 import { NodeHostPort } from '../src/shells/node-host.js';
 import type { HostPort } from '../src/core/host.js';
 
@@ -33,6 +33,9 @@ async function vectorDocx(vector: Uint8Array): Promise<Uint8Array> {
   ]));
 }
 
+const docxItems = (sourcePaths: readonly string[]) =>
+  sourcePaths.map((sourcePath) => ({ kind: 'docx' as const, sourcePath, originalPath: sourcePath }));
+
 test('master ingest creates outline candidates, preserves tagged headings, image parts and source locations', async t => {
   const root = path.resolve('.tmp', `kb-ingest-${randomUUID()}`);
   await fs.mkdir(root, { recursive: true });
@@ -44,8 +47,8 @@ test('master ingest creates outline candidates, preserves tagged headings, image
   const source = path.join(root, 'master.docx'), bytes = await sourceDocx(originalImage);
   await fs.writeFile(source, bytes);
   const before = await fs.readFile(source);
-  const report = await ingestMasterDocuments({
-    host, vaultRoot, sourcePaths: [source, source], stagingRoot: path.join(root, 'staging'), batchId: 'batch-synthetic',
+  const report = await ingestMaterials({
+    host, vaultRoot, items: docxItems([source, source]), stagingRoot: path.join(root, 'staging'), batchId: 'batch-synthetic',
   });
   assert.equal(report.candidateCount, 8);
   assert.equal(report.imageCount, 4);
@@ -73,8 +76,8 @@ test('master ingest creates outline candidates, preserves tagged headings, image
   assert.ok(archivedDocx.includes('files/batch-synthetic/source-1/source.docx'));
   assert.ok(archivedDocx.includes('files/batch-synthetic/source-2/source.docx'));
   for (const file of archivedDocx) assert.ok((await fs.readFile(path.join(vaultRoot, file))).equals(Buffer.from(bytes)));
-  await assert.rejects(ingestMasterDocuments({
-    host, vaultRoot, sourcePaths: [source], stagingRoot: path.join(root, 'staging-again'), batchId: report.batchId,
+  await assert.rejects(ingestMaterials({
+    host, vaultRoot, items: docxItems([source]), stagingRoot: path.join(root, 'staging-again'), batchId: report.batchId,
   }), /入库批次已存在/);
   assert.deepEqual(await fs.readFile(source), before);
 });
@@ -99,7 +102,7 @@ test('vector preview failure rolls back its batch and preserves previous batches
   const original = await vectorDocx(vector);
   await fs.writeFile(source, original);
   const before = await fs.readFile(source);
-  await assert.rejects(ingestMasterDocuments({ host, vaultRoot, sourcePaths: [source], stagingRoot: path.join(root, 'staging'), batchId: 'batch-no-converter' }), /宿主不支持生成图片预览/);
+  await assert.rejects(ingestMaterials({ host, vaultRoot, items: docxItems([source]), stagingRoot: path.join(root, 'staging'), batchId: 'batch-no-converter' }), /宿主不支持生成图片预览/);
   assert.deepEqual(await fs.readdir(path.join(vaultRoot, 'inbox')), ['batch-old']);
   assert.deepEqual(await fs.readdir(path.join(vaultRoot, 'files')), ['batch-old']);
   assert.equal(await fs.readFile(path.join(vaultRoot, 'inbox/batch-old/keep.md'), 'utf8'), 'older candidate');
@@ -107,7 +110,7 @@ test('vector preview failure rolls back its batch and preserves previous batches
 
   const corrupted = await vectorDocx(vector.subarray(0, 12));
   await fs.writeFile(source, corrupted);
-  await assert.rejects(ingestMasterDocuments({ host: real, vaultRoot, sourcePaths: [source], stagingRoot: path.join(root, 'staging-broken'), batchId: 'batch-corrupt-vector' }), /WMF|矢量/);
+  await assert.rejects(ingestMaterials({ host: real, vaultRoot, items: docxItems([source]), stagingRoot: path.join(root, 'staging-broken'), batchId: 'batch-corrupt-vector' }), /WMF|矢量/);
   assert.deepEqual(await fs.readdir(path.join(vaultRoot, 'inbox')), ['batch-old']);
   assert.deepEqual(await fs.readdir(path.join(vaultRoot, 'files')), ['batch-old']);
   assert.ok((await fs.readFile(source)).equals(Buffer.from(corrupted)));
@@ -133,7 +136,7 @@ test('master ingest failure rolls back only its new batch and leaves older batch
   const original = await sourceDocx(image);
   await fs.writeFile(source, original);
   const before = await fs.readFile(source);
-  await assert.rejects(ingestMasterDocuments({ host, vaultRoot, sourcePaths: [source], stagingRoot: path.join(root, 'staging'), batchId: 'batch-failed' }), /second-image persistence failure/);
+  await assert.rejects(ingestMaterials({ host, vaultRoot, items: docxItems([source]), stagingRoot: path.join(root, 'staging'), batchId: 'batch-failed' }), /second-image persistence failure/);
   assert.equal(await fs.readFile(path.join(vaultRoot, 'inbox/batch-old/keep.md'), 'utf8'), 'older batch');
   assert.equal(await fs.readFile(path.join(vaultRoot, 'files/batch-old/keep.png'), 'utf8'), 'older attachment');
   assert.deepEqual(await fs.readdir(path.join(vaultRoot, 'inbox')), ['batch-old']);

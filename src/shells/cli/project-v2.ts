@@ -113,6 +113,7 @@ import {
   type OutlineKbRecordSummary,
 } from "../../workbench/outline.js";
 import { assertOutputIsolation } from "../output-isolation.js";
+import { BASIC_IMAGE_EXTS, OUTLINE_IMAGE_EXTENSIONS } from "../shell-shared.js";
 import { serializedProject } from "./project-operations.js";
 
 function flag(args: string[], name: string, fallback?: string): string {
@@ -129,37 +130,6 @@ function volume(value: string): string {
       "分册名称包含非法字符；请使用 1–100 位字母、数字、空格、下划线或连字符。",
     );
   return value;
-}
-
-export async function readOutlineState(root: string): Promise<OutlineState> {
-  const target = path.join(root, "outline.json");
-  try {
-    const info = await lstat(target);
-    if (!info.isFile() || info.isSymbolicLink()) {
-      return {
-        kind: "error",
-        reason: "outline.json 不是项目内的普通文件",
-      };
-    }
-    const physical = await realpath(target);
-    if (physical !== path.join(await realpath(root), "outline.json")) {
-      return {
-        kind: "error",
-        reason: "outline.json 路径越界",
-      };
-    }
-    const bytes = await readFile(physical);
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return parseOutline(text);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT") {
-      return { kind: "missing" };
-    }
-    return {
-      kind: "error",
-      reason: error instanceof Error ? error.message : String(error),
-    };
-  }
 }
 
 async function inspectProjectJsonFile(
@@ -195,9 +165,12 @@ async function inspectProjectJsonFile(
   }
 }
 
-/** Read and validate project-level typography.json, failing closed on symlinks or invalid data. */
-export async function readTypographyState(root: string): Promise<TypographyState> {
-  const inspected = await inspectProjectJsonFile(root, "typography.json");
+async function readProjectJsonState<T>(
+  root: string,
+  filename: string,
+  parse: (text: string) => T,
+): Promise<T | { kind: "missing" } | { kind: "error"; reason: string }> {
+  const inspected = await inspectProjectJsonFile(root, filename);
   if (inspected.status === "missing") return { kind: "missing" };
   if (inspected.status === "invalid") {
     return { kind: "error", reason: inspected.reason };
@@ -205,13 +178,22 @@ export async function readTypographyState(root: string): Promise<TypographyState
   try {
     const bytes = await readFile(inspected.physicalTarget);
     const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return parseTypographySpec(text);
+    return parse(text);
   } catch (error) {
     return {
       kind: "error",
       reason: error instanceof Error ? error.message : String(error),
     };
   }
+}
+
+export async function readOutlineState(root: string): Promise<OutlineState> {
+  return readProjectJsonState(root, "outline.json", parseOutline);
+}
+
+/** Read and validate project-level typography.json, failing closed on symlinks or invalid data. */
+export async function readTypographyState(root: string): Promise<TypographyState> {
+  return readProjectJsonState(root, "typography.json", parseTypographySpec);
 }
 
 export async function listProjectMaterials(root: string): Promise<string[]> {
@@ -247,22 +229,6 @@ export async function listProjectMaterials(root: string): Promise<string[]> {
   await walk(materialsRoot);
   return collected.sort();
 }
-
-const OUTLINE_IMAGE_EXTENSIONS = new Set([
-  ".png",
-  ".jpg",
-  ".jpeg",
-  ".gif",
-  ".bmp",
-  ".tif",
-  ".tiff",
-  ".webp",
-  ".svg",
-  ".avif",
-  ".heic",
-  ".wmf",
-  ".emf",
-]);
 
 async function resolveOutlineMaterialStates(
   host: HostPort,
@@ -439,33 +405,7 @@ async function resolveOutlineMaterialStates(
 }
 
 async function readRequirementsState(root: string): Promise<RequirementsState> {
-  const target = path.join(root, "requirements.json");
-  try {
-    const info = await lstat(target);
-    if (!info.isFile() || info.isSymbolicLink()) {
-      return {
-        kind: "error",
-        reason: "requirements.json 不是项目内的普通文件",
-      };
-    }
-    const physical = await realpath(target);
-    if (physical !== path.join(await realpath(root), "requirements.json")) {
-      return {
-        kind: "error",
-        reason: "requirements.json 路径越界",
-      };
-    }
-    const bytes = await readFile(physical);
-    const text = new TextDecoder("utf-8", { fatal: true }).decode(bytes);
-    return parseRequirements(text);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "ENOENT")
-      return { kind: "missing" };
-    return {
-      kind: "error",
-      reason: error instanceof Error ? error.message : String(error),
-    };
-  }
+  return readProjectJsonState(root, "requirements.json", parseRequirements);
 }
 
 async function registeredTenderSources(
@@ -575,6 +515,37 @@ async function readQuoteSource(
   if (extension === ".txt" || extension === ".md")
     return new TextDecoder("utf-8", { fatal: true }).decode(bytes);
   throw new Error("原文引用暂只支持 DOCX、TXT 或 Markdown 文件");
+}
+
+function isSafeVaultRelativeFile(relative: string): boolean {
+  return (
+    /^files\/(?:[\p{L}\p{N}_.() -]+\/)*[\p{L}\p{N}_.() -]+$/u.test(relative) &&
+    !relative.split("/").some((part) => part === "." || part === "..")
+  );
+}
+
+type KbMediaReferenceParse =
+  | { ok: true; decoded: string; id: string; relative: string }
+  | { ok: false; code: "bad_encoding" }
+  | { ok: false; code: "bad_format" }
+  | { ok: false; code: "bad_path"; decoded: string; id: string; relative: string };
+
+function parseKbMediaReference(reference: string): KbMediaReferenceParse {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(reference);
+  } catch {
+    return { ok: false, code: "bad_encoding" };
+  }
+  const match = /^kb:([\p{L}\p{N}-]+)\/(.+)$/u.exec(decoded);
+  if (!match) {
+    return { ok: false, code: "bad_format" };
+  }
+  const [, id, relative] = match;
+  if (!isSafeVaultRelativeFile(relative)) {
+    return { ok: false, code: "bad_path", decoded, id, relative };
+  }
+  return { ok: true, decoded, id, relative };
 }
 
 async function readSafeVaultSourceDocx(
@@ -848,26 +819,17 @@ async function loadFactContext(
       const checkedMediaRefs = new Set<string>();
       for (const reference of references) {
         if (!reference.startsWith("kb:")) continue;
-        let decoded: string;
-        try {
-          decoded = decodeURIComponent(reference);
-        } catch {
+        const parsed = parseKbMediaReference(reference);
+        if (!parsed.ok) {
+          if (parsed.code === "bad_path" && !checkedMediaRefs.has(parsed.decoded)) {
+            checkedMediaRefs.add(parsed.decoded);
+            kbMediaFileErrors.set(parsed.decoded, `KB 图片路径无效：${parsed.relative}`);
+          }
           continue;
         }
-        if (checkedMediaRefs.has(decoded)) continue;
-        checkedMediaRefs.add(decoded);
-        const match = /^kb:([\p{L}\p{N}-]+)\/(.+)$/u.exec(decoded);
-        if (!match) continue;
-        const [, , relative] = match;
-        if (
-          !/^files\/(?:[\p{L}\p{N}_.() -]+\/)*[\p{L}\p{N}_.() -]+$/u.test(
-            relative,
-          ) ||
-          relative.split("/").some((part) => part === "." || part === "..")
-        ) {
-          kbMediaFileErrors.set(decoded, `KB 图片路径无效：${relative}`);
-          continue;
-        }
+        if (checkedMediaRefs.has(parsed.decoded)) continue;
+        checkedMediaRefs.add(parsed.decoded);
+        const { decoded, relative } = parsed;
         try {
           const candidate = path.resolve(physicalVaultRoot, relative);
           const stat = await lstat(candidate);
@@ -989,32 +951,23 @@ async function kbImage(
   imageIndex?: number,
 ): Promise<{ bytes: Uint8Array; source: FactSource }> {
   if (!project.vaultId) throw new Error("KB 图片引用需要关联知识库");
-  let decoded: string;
-  try {
-    decoded = decodeURIComponent(reference);
-  } catch {
-    throw new Error("KB 图片引用包含无效百分号编码");
+  const parsed = parseKbMediaReference(reference);
+  if (!parsed.ok) {
+    if (parsed.code === "bad_encoding") throw new Error("KB 图片引用包含无效百分号编码");
+    if (parsed.code === "bad_format") throw new Error("KB 图片引用格式应为 kb:<record-id>/<file>");
+    const entry = context.records.get(parsed.id) ?? context.materials?.get(parsed.id);
+    if (!entry) throw new Error(`KB 图片证据记录或素材不存在：${parsed.id}`);
+    throw new Error("KB 图片路径无效");
   }
-  const match = /^kb:([\p{L}\p{N}-]+)\/(.+)$/u.exec(decoded);
-  if (!match) throw new Error("KB 图片引用格式应为 kb:<record-id>/<file>");
-  const [, id, relative] = match,
+  const { decoded, id, relative } = parsed,
     record = context.records.get(id),
     material = !record ? context.materials?.get(id) : undefined,
     entry = record ?? material;
   if (!entry) throw new Error(`KB 图片证据记录或素材不存在：${id}`);
-  if (
-    !/^files\/(?:[\p{L}\p{N}_.() -]+\/)*[\p{L}\p{N}_.() -]+$/u.test(relative) ||
-    relative.split("/").some((part) => part === "." || part === "..")
-  )
-    throw new Error("KB 图片路径无效");
   if (!asStringList(entry.fields.files).includes(relative))
     throw new Error(`图片未登记在知识库记录或素材中：${id}`);
   const extension = path.extname(relative).toLocaleLowerCase("en-US");
-  if (
-    ![".png", ".jpg", ".jpeg", ".gif", ".bmp", ".tif", ".tiff", ".webp"].includes(
-      extension,
-    )
-  )
+  if (!BASIC_IMAGE_EXTS.has(extension))
     throw new Error("KB 引用文件不是支持的图片类型");
   const kb = new KnowledgeBase(host, knowledgeBasesRoot()),
     vaultRoot = kb.vaultRoot(project.vaultId);
@@ -1462,19 +1415,20 @@ function verifiedSources(
           issues.push("引用主体核实签名失效，请重新核实资料");
         let current: FactSource;
         if (source.media) {
-          let decoded: string;
-          try {
-            decoded = decodeURIComponent(source.reference);
-          } catch {
+          const parsed = parseKbMediaReference(source.reference);
+          if (!parsed.ok && parsed.code === "bad_encoding") {
             throw new Error("KB 图片引用包含无效百分号编码");
           }
-          const match = /^kb:([\p{L}\p{N}-]+)\/(.+)$/u.exec(decoded);
-          const record = match && context.records.get(match[1]);
-          const material = !record && match ? context.materials?.get(match[1]) : undefined;
-          if (!match || (!record && !material))
+          if (!parsed.ok && parsed.code === "bad_format") {
+            throw new Error("KB 图片证据记录或素材不存在");
+          }
+          const { decoded, id, relative } = parsed;
+          const record = context.records.get(id);
+          const material = !record ? context.materials?.get(id) : undefined;
+          if (!record && !material)
             throw new Error("KB 图片证据记录或素材不存在");
           if (record) {
-            if (!asStringList(record.fields.files).includes(match[2]))
+            if (!asStringList(record.fields.files).includes(relative))
               throw new Error("KB 图片已从证据记录中移除");
             const mediaFileError = kbMediaFileErrors.get(decoded);
             if (mediaFileError) throw new Error(mediaFileError);
@@ -1484,7 +1438,7 @@ function verifiedSources(
               imageIndex: source.imageIndex,
             };
           } else {
-            if (!asStringList(material!.fields.files).includes(match[2]))
+            if (!asStringList(material!.fields.files).includes(relative))
               throw new Error("KB 图片已从写作素材中移除");
             const mediaFileError = kbMediaFileErrors.get(decoded);
             if (mediaFileError) throw new Error(mediaFileError);
@@ -1616,28 +1570,12 @@ async function resolveOutlineKbMediaStates(
     let imageCandidateCount = 0;
     let lastError: string | null = null;
     for (const relative of files) {
-      if (
-        !/^files\/(?:[\p{L}\p{N}_.() -]+\/)*[\p{L}\p{N}_.() -]+$/u.test(
-          relative,
-        ) ||
-        relative.split("/").some((part) => part === "." || part === "..")
-      ) {
+      if (!isSafeVaultRelativeFile(relative)) {
         lastError = `附件路径无效：${relative}`;
         continue;
       }
       const extension = path.extname(relative).toLocaleLowerCase("en-US");
-      if (
-        ![
-          ".png",
-          ".jpg",
-          ".jpeg",
-          ".gif",
-          ".bmp",
-          ".tif",
-          ".tiff",
-          ".webp",
-        ].includes(extension)
-      ) {
+      if (!BASIC_IMAGE_EXTS.has(extension)) {
         continue;
       }
       imageCandidateCount++;

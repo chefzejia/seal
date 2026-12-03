@@ -43,7 +43,7 @@ for(const [id,baseRelative,at,route,label,real]of [
 }
 const goldenSource=path.join(tester,'inputs/golden-offer.base.docx'),golden=await readFile(goldenSource);
 let staged=await editTextDocument(golden,[{op:'insert',at:'p:0',position:'after',markdown:'| 证据 | 备注 |\n| --- | --- |\n|  | 相邻备注完整 |'}]);
-staged=await editTextDocument(staged,[{op:'insert',at:'t:0/r:1/c:0/p:0',position:'after',markdown:'![证据](image.png)',images:[certificate],pendingImages:true}]);
+staged=await editTextDocument(staged,[{op:'insert',at:'t:0/r:1/c:0/p:0',position:'after',markdown:'![证据](image.png)',images:[certificate],imageCaptions:['持证方：测试单位']}]);
 await save('regression-ordinary-pending-staged',staged,goldenSource);
 const fonts=path.resolve('.tmp/evidence/milestone-29/worker/fonts.conf'),profile=pathToFileURL(path.join(root,'lo-profile')).href;
 const results=[];

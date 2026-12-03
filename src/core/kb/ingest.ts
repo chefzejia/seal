@@ -27,15 +27,12 @@ export interface IngestCandidateSummary extends Pick<IngestCandidate, 'id' | 'ti
   sourceType?: IngestSourceType;
 }
 
-export interface IngestMasterReport {
+export interface IngestMaterialsReport {
   batchId: string;
   sourceCount: number;
   candidateCount: number;
   imageCount: number;
   candidates: IngestCandidateSummary[];
-}
-
-export interface IngestMaterialsReport extends IngestMasterReport {
   skipped: IngestSkippedItem[];
 }
 
@@ -694,41 +691,4 @@ export async function ingestMaterials(input: {
   } finally {
     await input.host.removeDirectory(input.stagingRoot);
   }
-}
-
-export async function ingestMasterDocuments(input: {
-  host: HostPort;
-  vaultRoot: string;
-  sourcePaths: readonly string[];
-  originalSourcePaths?: readonly string[];
-  stagingRoot: string;
-  batchId?: string;
-  commit?: (report: IngestMasterReport) => Promise<void>;
-}): Promise<IngestMasterReport> {
-  if (!input.sourcePaths.length) throw new Error('至少提供一个 DOCX 母本');
-  const report = await ingestMaterials({
-    host: input.host,
-    vaultRoot: input.vaultRoot,
-    items: input.sourcePaths.map((sourcePath, index) => ({
-      kind: 'docx' as const,
-      sourcePath,
-      originalPath: input.originalSourcePaths?.[index] ?? sourcePath,
-    })),
-    stagingRoot: input.stagingRoot,
-    batchId: input.batchId,
-    commit: input.commit ? async (full) => input.commit!({
-      batchId: full.batchId,
-      sourceCount: full.sourceCount,
-      candidateCount: full.candidateCount,
-      imageCount: full.imageCount,
-      candidates: full.candidates,
-    }) : undefined,
-  });
-  return {
-    batchId: report.batchId,
-    sourceCount: report.sourceCount,
-    candidateCount: report.candidateCount,
-    imageCount: report.imageCount,
-    candidates: report.candidates,
-  };
 }

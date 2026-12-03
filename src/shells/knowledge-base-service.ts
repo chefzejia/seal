@@ -3,6 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { NodeHostPort } from './node-host.js';
 import { KnowledgeBase } from '../core/kb/index.js';
+import { createPathMutex } from './shell-shared.js';
 
 export function knowledgeBasesRoot(): string {
   if (process.env.SEAL_VAULTS_ROOT) return path.resolve(process.env.SEAL_VAULTS_ROOT);
@@ -31,11 +32,8 @@ export function knowledgeBase(root = knowledgeBasesRoot()): KnowledgeBase {
   return new KnowledgeBase(new NodeHostPort(), root);
 }
 
-const queues = new Map<string, Promise<unknown>>();
-export async function serializedKnowledgeBase<T>(root: string, action: () => Promise<T>): Promise<T> {
-  const key = path.resolve(root), previous = queues.get(key) ?? Promise.resolve();
-  const next = previous.catch(() => {}).then(action);
-  queues.set(key, next);
-  try { return await next; }
-  finally { if (queues.get(key) === next) queues.delete(key); }
+const withKnowledgeBaseLock = createPathMutex((root) => path.resolve(root));
+
+export function serializedKnowledgeBase<T>(root: string, action: () => Promise<T>): Promise<T> {
+  return withKnowledgeBaseLock(root, action);
 }

@@ -1448,7 +1448,6 @@ export async function importDocxBlocks(options: {
   sourceDocx: Uint8Array;
   sourceRange: { from: string; to: string };
   pageBreakBefore?: boolean;
-  pendingImages?: boolean;
   copySeal?: { name: string; id: number };
 }): Promise<{ compiledXml: string; mediaHashes: string[]; importedBlockCount: number }> {
   const { sourceParts, sourceDocXml, sourceDocNs, selectedBlocks, rawSliceXml } = await resolveBlockSlice(

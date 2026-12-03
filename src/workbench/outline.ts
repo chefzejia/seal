@@ -501,6 +501,39 @@ export function buildOutlineView(input: {
   };
 }
 
+function matchesOutlineFilter(
+  row: OutlineRowView,
+  filter: OutlineRowFilter,
+): boolean {
+  switch (filter) {
+    case "all":
+      return true;
+    case "missing_material":
+      return row.included && row.resolvedMaterialStatus === "missing";
+    case "needs_review":
+      return row.included && row.resolvedMaterialStatus === "needs_review";
+    case "uncovered_req":
+      return (
+        row.included &&
+        (row.resolvedRequirements.some(
+          (req) => req.mustRespond && req.responses.length === 0,
+        ) ||
+          (row.kind === "authored" &&
+            (!row.requirementIds || row.requirementIds.length === 0)))
+      );
+    case "template":
+      return row.kind === "template";
+    case "authored":
+      return row.kind === "authored";
+    case "attachment":
+      return row.kind === "attachment";
+    case "excluded":
+      return !row.included;
+    case "c17":
+      return row.c17Issues.length > 0;
+  }
+}
+
 /** Search and filter outline rows while preserving every ancestor of matched child nodes. */
 export function filterOutlineRows(
   rows: readonly OutlineRowView[],
@@ -523,44 +556,7 @@ export function filterOutlineRows(
 
   for (const row of rows) {
     if (volume && row.volume !== volume) continue;
-
-    let filterMatch = true;
-    switch (filter) {
-      case "all":
-        filterMatch = true;
-        break;
-      case "missing_material":
-        filterMatch = row.included && row.resolvedMaterialStatus === "missing";
-        break;
-      case "needs_review":
-        filterMatch = row.included && row.resolvedMaterialStatus === "needs_review";
-        break;
-      case "uncovered_req":
-        filterMatch =
-          row.included &&
-          (row.resolvedRequirements.some(
-            (req) => req.mustRespond && req.responses.length === 0,
-          ) ||
-            (row.kind === "authored" &&
-              (!row.requirementIds || row.requirementIds.length === 0)));
-        break;
-      case "template":
-        filterMatch = row.kind === "template";
-        break;
-      case "authored":
-        filterMatch = row.kind === "authored";
-        break;
-      case "attachment":
-        filterMatch = row.kind === "attachment";
-        break;
-      case "excluded":
-        filterMatch = !row.included;
-        break;
-      case "c17":
-        filterMatch = row.c17Issues.length > 0;
-        break;
-    }
-    if (!filterMatch) continue;
+    if (!matchesOutlineFilter(row, filter)) continue;
 
     if (query) {
       const haystack = [
@@ -682,28 +678,18 @@ export function outlineFilterCounts(
   volume?: string,
 ): Record<OutlineRowFilter, number> {
   const scoped = volume ? rows.filter((row) => row.volume === volume) : rows;
+  const count = (filter: OutlineRowFilter) =>
+    scoped.filter((row) => matchesOutlineFilter(row, filter)).length;
   return {
     all: scoped.length,
-    missing_material: scoped.filter(
-      (row) => row.included && row.resolvedMaterialStatus === "missing",
-    ).length,
-    needs_review: scoped.filter(
-      (row) => row.included && row.resolvedMaterialStatus === "needs_review",
-    ).length,
-    uncovered_req: scoped.filter(
-      (row) =>
-        row.included &&
-        (row.resolvedRequirements.some(
-          (req) => req.mustRespond && req.responses.length === 0,
-        ) ||
-          (row.kind === "authored" &&
-            (!row.requirementIds || row.requirementIds.length === 0))),
-    ).length,
-    template: scoped.filter((row) => row.kind === "template").length,
-    authored: scoped.filter((row) => row.kind === "authored").length,
-    attachment: scoped.filter((row) => row.kind === "attachment").length,
-    excluded: scoped.filter((row) => !row.included).length,
-    c17: scoped.filter((row) => row.c17Issues.length > 0).length,
+    missing_material: count("missing_material"),
+    needs_review: count("needs_review"),
+    uncovered_req: count("uncovered_req"),
+    template: count("template"),
+    authored: count("authored"),
+    attachment: count("attachment"),
+    excluded: count("excluded"),
+    c17: count("c17"),
   };
 }
 
