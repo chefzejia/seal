@@ -3841,10 +3841,11 @@ async function loadDraftVolumeSnapshots(
   volumeName: string,
   draftBytes: Uint8Array,
   ledger: BidLedger,
+  prevalidatedParts?: ReadonlyMap<string, Uint8Array>,
 ): Promise<LoadDraftVolumeResult> {
-  let parts: Map<string, Uint8Array>;
+  let parts: ReadonlyMap<string, Uint8Array>;
   try {
-    parts = await validatePackageStructure(draftBytes);
+    parts = prevalidatedParts ?? (await validatePackageStructure(draftBytes));
   } catch (error) {
     return {
       kind: "corrupt",
@@ -4066,6 +4067,7 @@ async function loadDraftVolumeSnapshots(
 async function collectVerbatimReceiptIssues(input: {
   receipts: readonly KbCopyReceipt[];
   drafts: ReadonlyMap<string, Uint8Array>;
+  draftParts?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
   ledger: BidLedger;
   loadedVolumes: Map<string, LoadDraftVolumeResult>;
   emittedVerbatimKeys: Set<string>;
@@ -4093,7 +4095,12 @@ async function collectVerbatimReceiptIssues(input: {
 
     let loaded = input.loadedVolumes.get(receipt.draft);
     if (!loaded) {
-      loaded = await loadDraftVolumeSnapshots(receipt.draft, draftBytes, input.ledger);
+      loaded = await loadDraftVolumeSnapshots(
+        receipt.draft,
+        draftBytes,
+        input.ledger,
+        input.draftParts?.get(receipt.draft),
+      );
       input.loadedVolumes.set(receipt.draft, loaded);
     }
     if (!seenCorruptDrafts.has(receipt.draft)) {
@@ -4155,6 +4162,7 @@ export async function checkOutlineConsistency(input: {
   confirmationStatus: OutlineConfirmationStatus;
   workflowMode?: WorkflowMode;
   drafts: ReadonlyMap<string, Uint8Array>;
+  draftParts?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
   ledger: BidLedger;
   kbRecordHasFiles?: ReadonlyMap<string, boolean>;
   kbMaterialIds?: ReadonlySet<string>;
@@ -4208,7 +4216,12 @@ export async function checkOutlineConsistency(input: {
       Extract<LoadDraftVolumeResult, { kind: "ok" }>
     >();
     for (const [volumeName, draftBytes] of drafts) {
-      const loaded = await loadDraftVolumeSnapshots(volumeName, draftBytes, ledger);
+      const loaded = await loadDraftVolumeSnapshots(
+        volumeName,
+        draftBytes,
+        ledger,
+        input.draftParts?.get(volumeName),
+      );
       loadedVolumeByName.set(volumeName, loaded);
       for (const issue of loaded.corruptIssues) issues.push(issue);
       if (loaded.kind === "ok" && loaded.profiles.length > 0) {
@@ -4429,6 +4442,7 @@ export async function checkOutlineConsistency(input: {
     await collectVerbatimReceiptIssues({
       receipts,
       drafts,
+      draftParts: input.draftParts,
       ledger,
       loadedVolumes: loadedVolumeByName,
       emittedVerbatimKeys,
@@ -4532,6 +4546,7 @@ export async function checkOutlineConsistency(input: {
       volumeName,
       draftBytes,
       ledger,
+      input.draftParts?.get(volumeName),
     );
     loadedVolumeByName.set(volumeName, loadedVolume);
     const seenVolumeIssueKeys = new Set<string>();
@@ -5855,6 +5870,7 @@ export async function checkOutlineConsistency(input: {
   await collectVerbatimReceiptIssues({
     receipts,
     drafts,
+    draftParts: input.draftParts,
     ledger,
     loadedVolumes: loadedVolumeByName,
     emittedVerbatimKeys,

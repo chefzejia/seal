@@ -1,6 +1,6 @@
 import type { HostPort } from "../host.js";
-import { compareDocuments } from "../docx/package-compare.js";
-import { readableParagraphs, readOnlyHints } from "../docx/read-document.js";
+import { compareDocumentParts } from "../docx/package-compare.js";
+import { extractReadableData } from "../docx/read-document.js";
 import { resolveAddress } from "../docx/addresses.js";
 import { validatePackageStructure } from "../docx/package-structure.js";
 import { validatePackageImages } from "../docx/package-images.js";
@@ -202,6 +202,8 @@ export async function checkDraft(
     requirementsState?: RequirementsState;
     knownDrafts?: readonly string[];
     includeOrphanCoverage?: boolean;
+    draftParts?: ReadonlyMap<string, Uint8Array>;
+    baseParts?: ReadonlyMap<string, Uint8Array>;
   },
 ): Promise<DraftCheckReport> {
   const { name, root, draft, base, project, secret } = input;
@@ -209,9 +211,9 @@ export async function checkDraft(
   const baseValid =
     typeof ledger.bases?.[name] === "string" &&
     ledger.bases[name] === sha256Hex(base);
-  let parts: Map<string, Uint8Array>;
+  let parts: ReadonlyMap<string, Uint8Array>;
   try {
-    parts = await validatePackageStructure(draft);
+    parts = input.draftParts ?? (await validatePackageStructure(draft));
   } catch (error) {
     return {
       draft: name,
@@ -228,9 +230,9 @@ export async function checkDraft(
   const images = await validatePackageImages(parts, host);
   const decoder = new TextDecoder("utf-8", { fatal: true });
   const xml = decoder.decode(parts.get("word/document.xml")!);
-  let baseParts: Map<string, Uint8Array>;
+  let baseParts: ReadonlyMap<string, Uint8Array>;
   try {
-    baseParts = await validatePackageStructure(base);
+    baseParts = input.baseParts ?? (await validatePackageStructure(base));
   } catch {
     return {
       draft: name,
@@ -245,7 +247,7 @@ export async function checkDraft(
       limitations: ["分册基准无法读取，其他检查未执行"],
     };
   }
-  const differences = await compareDocuments(base, draft);
+  const differences = compareDocumentParts(baseParts, parts);
   let ranges: ReturnType<typeof sealRanges> = [];
   try {
     ranges = sealRanges(xml);
@@ -506,16 +508,14 @@ export async function checkDraft(
   if (input.outline?.invalidAuthorizations?.length) {
     invalidAuthorizations.push(...input.outline.invalidAuthorizations);
   }
-  const readonlyHints = readOnlyHints(parts);
+  const { paragraphs, readonlyHints } = extractReadableData(parts);
   const identityIssues: Array<{
     address: string;
     value: string;
     reason: string;
   }> = [];
   if (input.identity)
-    identityIssues.push(
-      ...checkIdentity(readableParagraphs(parts), input.identity),
-    );
+    identityIssues.push(...checkIdentity(paragraphs, input.identity));
   if (input.identityError)
     identityIssues.push({
       address: "",
@@ -555,14 +555,14 @@ export async function checkDraft(
         open.map((item) => `_Seal_P_${item.id}`),
         pendingMediaMarkerNames(ledger),
       ),
-      C11: readableParagraphs(parts).flatMap((block) =>
+      C11: paragraphs.flatMap((block) =>
         invalidDates(block.text).map((date) => ({
           address: block.address,
           ...date,
         })),
       ),
       C12: input.requirements?.C12 ?? [],
-      C13: checkMoney(readableParagraphs(parts)),
+      C13: checkMoney(paragraphs),
       C14: input.requirements?.C14 ?? [],
       C16: auditImageLayout(
         xml,

@@ -1635,13 +1635,36 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     loaded.quoteErrors,
     loaded.kbMediaFileErrors,
   );
-  const volumes = [];
+  const volumes: Array<{
+    name: string;
+    file: string;
+    draft: Uint8Array;
+    base: Uint8Array;
+    draftParts?: ReadonlyMap<string, Uint8Array>;
+    baseParts?: ReadonlyMap<string, Uint8Array>;
+  }> = [];
   for (const name of project.drafts) {
     const file = await draftPath(root, name),
       baseFile = await draftPath(root, name, true);
     const draft = await readBase(root, file),
       base = await readBase(root, baseFile);
-    volumes.push({ name, file, draft, base });
+    let draftParts: ReadonlyMap<string, Uint8Array> | undefined;
+    try {
+      draftParts = await validatePackageStructure(draft);
+    } catch {
+      /* Corrupt packages are reported by C01/C17 with exact check diagnostics. */
+    }
+    let baseParts: ReadonlyMap<string, Uint8Array> | undefined;
+    try {
+      baseParts = await validatePackageStructure(base);
+    } catch {
+      /* Corrupt baseline packages are reported by C06/C07/C15. */
+    }
+    volumes.push({ name, file, draft, base, draftParts, baseParts });
+  }
+  const draftPartsByName = new Map<string, ReadonlyMap<string, Uint8Array>>();
+  for (const volumeItem of volumes) {
+    if (volumeItem.draftParts) draftPartsByName.set(volumeItem.name, volumeItem.draftParts);
   }
   const requirements = await readRequirementsState(root);
   const outline = await readOutlineState(root);
@@ -1700,6 +1723,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     confirmationStatus: outlineConfirmation.status,
     workflowMode: project.workflowMode,
     drafts: new Map(volumes.map((item) => [item.name, item.draft])),
+    draftParts: draftPartsByName,
     ledger,
     kbRecordHasFiles: loaded.kbRecordHasFiles,
     kbMaterialIds: new Set(loaded.kbMaterials.keys()),
@@ -1728,23 +1752,19 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
   const validCoverageMarks: CoverageMark[] = [];
   const expiredCoverageIds = new Set<string>();
   for (const volumeItem of volumes) {
-    try {
-      const parts = await validatePackageStructure(volumeItem.draft);
-      const xml = decoder.decode(parts.get("word/document.xml")!);
-      const evaluated = await evaluateCoverageMarks({
-        marks: ledger.requirements,
-        draft: volumeItem.name,
-        xml,
-        root,
-        secret,
-        context: reviewContext,
-        requirements,
-      });
-      validCoverageMarks.push(...evaluated.validMarks);
-      for (const id of evaluated.expiredIds) expiredCoverageIds.add(id);
-    } catch {
-      /* Broken package structure is reported as C01 and cannot satisfy coverage. */
-    }
+    if (!volumeItem.draftParts) continue;
+    const xml = decoder.decode(volumeItem.draftParts.get("word/document.xml")!);
+    const evaluated = await evaluateCoverageMarks({
+      marks: ledger.requirements,
+      draft: volumeItem.name,
+      xml,
+      root,
+      secret,
+      context: reviewContext,
+      requirements,
+    });
+    validCoverageMarks.push(...evaluated.validMarks);
+    for (const id of evaluated.expiredIds) expiredCoverageIds.add(id);
   }
   const coveredIds = new Set(validCoverageMarks.map((mark) => mark.id));
   const requirementResults = await checkRequirements(
@@ -1752,6 +1772,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     sources,
     new Map(volumes.map((item) => [item.name, item.draft])),
     coveredIds,
+    draftPartsByName,
   );
   const allOutlineInvalidAuths = [
     ...(outlineConfirmation.invalidAuthorization
@@ -1773,6 +1794,8 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
         root,
         draft: item.draft,
         base: item.base,
+        ...(item.draftParts ? { draftParts: item.draftParts } : {}),
+        ...(item.baseParts ? { baseParts: item.baseParts } : {}),
         ledger: rawLedger,
         project,
         secret,

@@ -9,7 +9,7 @@ import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from '../d
 import { layoutBox } from '../docx/layout.js';
 import { startCellBlocks, terminateCellBlocks, type ImageAlignment } from '../docx/image-insert.js';
 import { extractFirstRunPr, injectPageBreakBefore, isMergedContinuation, parseDocumentBody, parseRowCells, xmlElements } from '../docx/xml.js';
-import { editTextDocument, editTextDocumentWithMeta, type DocumentEdit } from '../docx/text-document.js';
+import { editTextDocumentWithMeta, type DocumentEdit } from '../docx/text-document.js';
 import type { TypographySpec } from '../docx/typography.js';
 import { previewDocxBlockKinds } from '../docx/block-import.js';
 import { cellStyleSource, resolveCheckTarget, resolveTextTarget, type AppliedTocEffect, type TextBatchEdit } from '../docx/text-batch.js';
@@ -18,10 +18,6 @@ import { editableText, firstVisibleRunProperties, visibleOffsetBefore, visibleRu
 import { rangeRelation, sealCopyRanges, sealRanges } from '../docx/seal-ranges.js';
 import { sha256Hex } from '../docx/zip.js';
 import { displayedFactValue, type FactResolution, type FactSource } from './facts.js';
-
-async function documentXml(bytes: Uint8Array): Promise<string> {
-  return new TextDecoder('utf-8', { fatal: true }).decode((await validatePackageStructure(bytes)).get('word/document.xml')!);
-}
 
 function isVerifiedHistoricalRecordAmount(
   value: string,
@@ -541,7 +537,13 @@ function isIntervalCovered(length: number, intervals: ReadonlyArray<readonly [nu
 }
 
 export async function editBidDraft(input: { name: string; old: Uint8Array; base?: Uint8Array; host?: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'>; ledger: BidLedger; operations: AgentEdit[]; images: Map<AgentEdit, Uint8Array>; markdownImages: Map<AgentEdit, Uint8Array[]>; kbCopies?: ReadonlyMap<AgentEdit, ResolvedKbCopy>; facts?: ReadonlyMap<AgentEdit, FactResolution>; typography?: TypographySpec }): Promise<{ output: Uint8Array; ledger: BidLedger; pending: PendingRecord[]; operations: number; results: Array<{ op: string; status: 'applied'; views: Array<{ address: string; kind: string; text: string }> }> }> {
-  const { name, old } = input, ledger = structuredClone(input.ledger), xml = await documentXml(old);
+  const { name, old } = input, ledger = structuredClone(input.ledger);
+  const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
+  const oldParts = await validatePackageStructure(old);
+  const xml = utf8Decoder.decode(oldParts.get('word/document.xml')!);
+  const oldStylesXml = oldParts.has('word/styles.xml')
+    ? utf8Decoder.decode(oldParts.get('word/styles.xml')!)
+    : '';
   const ranges = sealRanges(xml), copyRanges = sealCopyRanges(xml), initialPending = new Map(ledger.pending.filter(item => item.draft === name && item.status !== 'removed').map(item => [`_Seal_P_${item.id}`, item]));
   const copyIds = new Map<WordAgentEdit, string>();
   const initialFillState = new Map(
@@ -1097,7 +1099,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         addFactFill(operation, sourceFact, seal.name.slice('_Seal_F_'.length), 'fact', caption ? caption + '\n' : '');
         return seal;
       });
-      const width = layoutBox(xml, position, { stylesXml: new TextDecoder().decode((await validatePackageStructure(input.old)).get('word/styles.xml') ?? new Uint8Array()) }).width / 635;
+      const width = layoutBox(xml, position, { stylesXml: oldStylesXml }).width / 635;
       const pictureBlocks = new Map(parsed.images.flatMap((image, index) => [[image.placeholder, { paragraph: '<w:p/>', width, atomic: !!imageCaptions[index] }] as const]));
       let content = layoutCaptionedImages(markdownBlocks(effectiveMarkdown, { tokens: parsed.tokens, widthTwips: width, typography: input.typography }).xml, pictureBlocks, operation.at.includes('/c:'));
       if (operation.pageBreakBefore) content = injectPageBreakBefore(content);
@@ -1311,16 +1313,19 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     else pushPrepared(operation, { op: 'set_cell', at: operation.at, value, yellow, ...(nativeHighlight !== undefined ? { nativeHighlight } : {}), seal });
   }
   const editedResult = prepared.length
-    ? await editTextDocumentWithMeta(old, prepared, input.host, undefined, input.typography)
+    ? await editTextDocumentWithMeta(old, prepared, input.host, undefined, input.typography, oldParts)
     : {
         bytes: old.slice(),
         tocEffects: [] as AppliedTocEffect[],
         nonTocInsertedAddresses: new Map<number, string[]>(),
         importedMediaHashes: new Map<number, string[]>(),
+        documentXml: xml,
+        validatedParts: oldParts,
       };
   let output = editedResult.bytes;
   const { tocEffects, nonTocInsertedAddresses, importedMediaHashes } = editedResult;
-  let outputXml = await documentXml(output);
+  let outputXml = editedResult.documentXml;
+  const currentParts: ReadonlyMap<string, Uint8Array> = editedResult.validatedParts;
   if (tocEffects.length > 0 || prepared.some(item => item.op === 'import_docx_blocks')) {
     const outputBookmarkIds = xmlElements(outputXml)
       .filter(item => item.name === 'w:bookmarkStart' || item.name === 'w:bookmarkEnd')
@@ -1896,7 +1901,18 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       added.push({ id, draft: name, category: reasons[0].category, note: reasons[0].note, reasons, status: 'open', originalHighlights: originals.slice(scope.start, scope.end) });
     }
   }
-  if (marking.length || pendingFacts.size) { output = await editTextDocument(output, marking, input.host, new Set(pendingFacts.keys())); outputXml = await documentXml(output); }
+  if (marking.length || pendingFacts.size) {
+    const marked = await editTextDocumentWithMeta(
+      output,
+      marking,
+      input.host,
+      new Set(pendingFacts.keys()),
+      undefined,
+      currentParts,
+    );
+    output = marked.bytes;
+    outputXml = marked.documentXml;
+  }
   const after = sealRanges(outputXml);
   for (const fillId of rangeEditsByFillId.keys()) {
     const fill = ledger.fills.find((item) => item.id === fillId && item.draft === name && item.status !== 'removed');

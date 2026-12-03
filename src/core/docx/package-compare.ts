@@ -24,11 +24,24 @@ function relationshipIdentities(parts: ReadonlyMap<string, Uint8Array>): Map<str
   return result;
 }
 
+/** Compare pre-validated immutable package parts independently of operation history. */
+export function compareDocumentParts(
+  before: ReadonlyMap<string, Uint8Array>,
+  after: ReadonlyMap<string, Uint8Array>,
+): Difference[] {
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  return compareBodyXml(
+    decoder.decode(before.get('word/document.xml')!),
+    decoder.decode(after.get('word/document.xml')!),
+    {
+      before: relationshipIdentities(before),
+      after: relationshipIdentities(after),
+    },
+  );
+}
+
 /** Compare package content independently of the operations that produced either file. */
 export async function compareDocuments(beforeBytes: Uint8Array, afterBytes: Uint8Array): Promise<Difference[]> {
   const before = await validatePackageStructure(beforeBytes), after = await validatePackageStructure(afterBytes);
-  const decoder = new TextDecoder('utf-8', { fatal: true });
-  return compareBodyXml(decoder.decode(before.get('word/document.xml')!), decoder.decode(after.get('word/document.xml')!), {
-    before: relationshipIdentities(before), after: relationshipIdentities(after),
-  });
+  return compareDocumentParts(before, after);
 }

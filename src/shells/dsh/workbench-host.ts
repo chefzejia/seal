@@ -25,6 +25,7 @@ import {
   BASIC_IMAGE_EXTS,
   DOCUMENT_ASSET_MIMES,
   OUTLINE_MATERIAL_MIMES,
+  mapWithConcurrency,
 } from "../shell-shared.js";
 import {
   assertKnowledgeBaseTree,
@@ -133,7 +134,8 @@ async function itemsFor(snapshot: Snapshot): Promise<ReviewItem[]> {
   const outlines: DraftOutlineHint[] = [];
   for (const volume of snapshot.volumes) {
     try {
-      const parts = await validatePackageStructure(volume.draft);
+      const parts =
+        volume.draftParts ?? (await validatePackageStructure(volume.draft));
       for (const block of readableParagraphs(parts))
         blocks.set(`${volume.name}:${block.address}`, block.text);
       try {
@@ -436,66 +438,73 @@ export class WorkbenchHost {
   }
 
   async overview() {
-    const projects: Array<Record<string, unknown>> = [],
-      vaults: Array<Record<string, unknown>> = [];
-    let entries: string[];
+    let projectEntries: string[];
     try {
-      entries = await fs.readdir(path.join(this.home, "projects"));
+      projectEntries = await fs.readdir(path.join(this.home, "projects"));
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      entries = [];
+      projectEntries = [];
     }
-    for (const id of entries) {
-      try {
-        const root = await this.projectRoot(id);
-        const snapshot = await serializedProject(root, () =>
-          readProjectSnapshot(this.host, root),
-        );
-        const binding = await readBinding(root);
-        projects.push({
-          id,
-          root,
-          project: snapshot.project,
-          ready: snapshot.ready,
-          counts: snapshot.counts,
-          outlineSummary: outlineSummaryFor(snapshot),
-          binding,
-        });
-      } catch (error) {
-        projects.push({ id, error: message(error) });
-      }
-    }
+    const projects = await mapWithConcurrency(
+      projectEntries,
+      4,
+      async (id): Promise<Record<string, unknown>> => {
+        try {
+          const root = await this.projectRoot(id);
+          const snapshot = await serializedProject(root, () =>
+            readProjectSnapshot(this.host, root),
+          );
+          const binding = await readBinding(root);
+          return {
+            id,
+            root,
+            project: snapshot.project,
+            ready: snapshot.ready,
+            counts: snapshot.counts,
+            outlineSummary: outlineSummaryFor(snapshot),
+            binding,
+          };
+        } catch (error) {
+          return { id, error: message(error) };
+        }
+      },
+    );
     const vaultRoot = knowledgeBasesRoot();
     assertKnowledgeBaseTree(vaultRoot);
+    let vaultEntries: string[];
     try {
-      entries = await fs.readdir(vaultRoot);
+      vaultEntries = await fs.readdir(vaultRoot);
     } catch (error) {
       if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-      entries = [];
+      vaultEntries = [];
     }
     const kb = new KnowledgeBase(this.host, vaultRoot),
       date = new Date().toISOString().slice(0, 10);
-    for (const id of entries) {
-      try {
-        const metadata = await kb.metadata(id),
-          subject = await kb.get(id, "subject"),
-          health = await kb.health(id, date, { checkImages: "none" }),
-          pendingBatches = await kb.listPendingBatches(id);
-        vaults.push({
-          ...metadata,
-          creditCode: subject.fields.creditCode,
-          ...summarizeVaultOverview({
-            records: health.records,
-            materials: health.materials ?? [],
-            issues: health.issues,
-            subject,
-            pendingBatches,
-          }),
-        });
-      } catch (error) {
-        vaults.push({ vaultId: id, error: message(error) });
-      }
-    }
+    const vaults = await mapWithConcurrency(
+      vaultEntries,
+      4,
+      async (id): Promise<Record<string, unknown>> => {
+        try {
+          const metadata = await kb.metadata(id),
+            subject = await kb.get(id, "subject"),
+            health = await kb.health(id, date, { checkImages: "none" }),
+            pendingBatches = await kb.listPendingBatches(id);
+          return {
+            ...metadata,
+            creditCode: subject.fields.creditCode,
+            ...summarizeVaultOverview({
+              records: health.records,
+              materials: health.materials ?? [],
+              issues: health.issues,
+              subject,
+              pendingBatches,
+            }),
+          };
+        } catch (error) {
+          return { vaultId: id, error: message(error) };
+        }
+      },
+    );
     const vaultNameById = new Map<string, string>();
     for (const vault of vaults) {
       if (
@@ -891,7 +900,8 @@ export class WorkbenchHost {
         }
         const volume = volumeByDraft.get(draft);
         if (!volume) throw new Error("分册不存在");
-        const parts = await validatePackageStructure(volume.draft);
+        const parts =
+          volume.draftParts ?? (await validatePackageStructure(volume.draft));
         const xml = decode(parts.get("word/document.xml")!);
         const cache: DraftReviewCache = { parts };
         xmlByDraft.set(draft, xml);

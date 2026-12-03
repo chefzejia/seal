@@ -5,7 +5,7 @@ import { validateImageBytes } from './zip.js';
 export interface ImageIssue { part: string; reason: string }
 
 /** Check image parts one at a time so decoded pixel buffers are not retained. */
-export async function validatePackageImages(entries: Map<string, Uint8Array>, host: Pick<HostPort, 'validateImage'> = {}): Promise<ImageIssue[]> {
+export async function validatePackageImages(entries: ReadonlyMap<string, Uint8Array>, host: Pick<HostPort, 'validateImage'> = {}): Promise<ImageIssue[]> {
   const defaults = new Map<string, string>(), overrides = new Map<string, string>();
   const parser = new SaxesParser();
   parser.on('opentag', tag => {

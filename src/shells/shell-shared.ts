@@ -1,4 +1,26 @@
-/** Shared shell-layer synchronization and media/MIME definitions. */
+/** Shared shell-layer synchronization, concurrency, and media/MIME definitions. */
+
+/** Map items with bounded concurrency while preserving exact input order. */
+export async function mapWithConcurrency<T, R>(
+  items: readonly T[],
+  concurrency: number,
+  worker: (item: T, index: number) => Promise<R>,
+): Promise<R[]> {
+  if (items.length === 0) return [];
+  const limit = Math.max(1, Math.floor(concurrency));
+  const results = new Array<R>(items.length);
+  let nextIndex = 0;
+  const runWorker = async () => {
+    while (nextIndex < items.length) {
+      const index = nextIndex++;
+      results[index] = await worker(items[index], index);
+    }
+  };
+  await Promise.all(
+    Array.from({ length: Math.min(limit, items.length) }, () => runWorker()),
+  );
+  return results;
+}
 
 export function createPathMutex(
   normalizeKey: (root: string) => Promise<string> | string,

@@ -270,20 +270,42 @@ function readableEntries(parts: ReadonlyMap<string, Uint8Array>): Entry[] {
   return [...bodyEntries(xml, styles, 'word/document.xml', true), ...relatedEntries(parts, xml, rels, styles)];
 }
 
-/** Full paragraph text from the same body and referenced stories available to read. */
-export function readableParagraphs(parts: ReadonlyMap<string, Uint8Array>): Array<{ address: string; text: string }> {
-  return readableEntries(parts)
+function projectParagraphs(entries: readonly Entry[]): Array<{ address: string; text: string }> {
+  return entries
     .filter(entry => entry.kind === 'paragraph')
     .map(entry => ({ address: entry.address ?? entry.location, text: entry.source.search }));
 }
 
-/** Read-only hints use the same structural projection and hint detection as the reading view. */
-export function readOnlyHints(parts: ReadonlyMap<string, Uint8Array>) {
-  return readableEntries(parts).filter(entry => !entry.editable).flatMap(entry => entry.hints.map((hint, index) => ({
+function projectReadOnlyHints(entries: readonly Entry[]) {
+  return entries.filter(entry => !entry.editable).flatMap(entry => entry.hints.map((hint, index) => ({
     id: `${entry.location}#${index}`, address: null, location: entry.location, editable: false as const,
     label: entry.label, kind: hint.kind, text: hint.text.slice(0, 200),
     reason: '只读区域存在疑似空白', suggestion: '请由人检查并处理此只读区域。',
   })));
+}
+
+export type ReadOnlyHint = ReturnType<typeof projectReadOnlyHints>[number];
+
+/** Extract both readable paragraphs and read-only hints in a single package pass. */
+export function extractReadableData(parts: ReadonlyMap<string, Uint8Array>): {
+  paragraphs: Array<{ address: string; text: string }>;
+  readonlyHints: ReadOnlyHint[];
+} {
+  const entries = readableEntries(parts);
+  return {
+    paragraphs: projectParagraphs(entries),
+    readonlyHints: projectReadOnlyHints(entries),
+  };
+}
+
+/** Full paragraph text from the same body and referenced stories available to read. */
+export function readableParagraphs(parts: ReadonlyMap<string, Uint8Array>): Array<{ address: string; text: string }> {
+  return projectParagraphs(readableEntries(parts));
+}
+
+/** Read-only hints use the same structural projection and hint detection as the reading view. */
+export function readOnlyHints(parts: ReadonlyMap<string, Uint8Array>) {
+  return projectReadOnlyHints(readableEntries(parts));
 }
 
 function normalized(options: ReadDocumentOptions): ReadDocumentOptions & { limit: number; maxChars: number; context: number } {

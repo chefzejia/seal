@@ -432,7 +432,7 @@ export function requirementCoverageDigest(
 }
 
 interface CachedPackage {
-  parts: Map<string, Uint8Array>;
+  parts: ReadonlyMap<string, Uint8Array>;
   paragraphs: Array<{ address: string; text: string }>;
   addressSet: Set<string>;
   documentXml: string;
@@ -440,8 +440,11 @@ interface CachedPackage {
 
 const utf8Decoder = new TextDecoder("utf-8", { fatal: true });
 
-async function loadCachedPackage(bytes: Uint8Array): Promise<CachedPackage> {
-  const parts = await validatePackageStructure(bytes);
+async function loadCachedPackage(
+  bytes: Uint8Array,
+  prevalidatedParts?: ReadonlyMap<string, Uint8Array>,
+): Promise<CachedPackage> {
+  const parts = prevalidatedParts ?? (await validatePackageStructure(bytes));
   const paragraphs = readableParagraphs(parts);
   const addressSet = new Set(paragraphs.map((block) => block.address));
   const documentXml = utf8Decoder.decode(parts.get("word/document.xml")!);
@@ -783,6 +786,7 @@ export async function checkRequirements(
   sources: ReadonlyMap<string, Uint8Array>,
   drafts: ReadonlyMap<string, Uint8Array>,
   coveredIds: ReadonlySet<string> = new Set(),
+  prevalidatedDraftParts?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>,
 ) {
   const C12: Array<{
       id?: string;
@@ -810,7 +814,7 @@ export async function checkRequirements(
           if (!bytes) throw new Error("响应分册不存在");
           let pkg = draftCache.get(response.draft);
           if (!pkg) {
-            pkg = await loadCachedPackage(bytes);
+            pkg = await loadCachedPackage(bytes, prevalidatedDraftParts?.get(response.draft));
             draftCache.set(response.draft, pkg);
           }
           if (!pkg.addressSet.has(response.address))

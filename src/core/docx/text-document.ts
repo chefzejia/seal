@@ -27,14 +27,18 @@ export async function editTextDocumentWithMeta(
   host: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'> = {},
   pendingFacts?: ReadonlySet<string>,
   typography?: TypographySpec,
+  prevalidatedParts?: ReadonlyMap<string, Uint8Array>,
 ): Promise<{
   bytes: Uint8Array;
   tocEffects: AppliedTocEffect[];
   nonTocInsertedAddresses: Map<number, string[]>;
   importedMediaHashes: Map<number, string[]>;
+  documentXml: string;
+  validatedParts: ReadonlyMap<string, Uint8Array>;
 }> {
-  const parts = await validatePackageStructure(source);
-  const document = new TextDecoder('utf-8', { fatal: true }).decode(parts.get('word/document.xml')!);
+  const parts = prevalidatedParts ? new Map(prevalidatedParts) : await validatePackageStructure(source);
+  const decoder = new TextDecoder('utf-8', { fatal: true });
+  const document = decoder.decode(parts.get('word/document.xml')!);
   const styles = parts.get('word/styles.xml'), drawings: string[] = [], prepared: TextBatchEdit[] = [];
   const importedMediaHashes = new Map<number, string[]>();
   const reservedBookmarkIds = new Set<number>();
@@ -210,6 +214,8 @@ export async function editTextDocumentWithMeta(
     tocEffects: batchResult.tocEffects,
     nonTocInsertedAddresses: batchResult.nonTocInsertedAddresses,
     importedMediaHashes,
+    documentXml: decoder.decode(output.get('word/document.xml')!),
+    validatedParts: output,
   };
 }
 
