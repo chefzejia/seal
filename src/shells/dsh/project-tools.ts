@@ -3,8 +3,9 @@ import type { HostPort } from "../../core/host.js";
 import type { ReadDocumentResult } from "../../core/docx/read-document.js";
 import { CHECK_CODES } from "../../core/bid/report.js";
 import { REQUIREMENT_KINDS } from "../../core/bid/requirements.js";
-import { runProject } from "../cli/project-v2.js";
-import { runKnowledgeBase } from "../cli/kb.js";
+import type { SaveInput } from "../../core/kb/index.js";
+import { executeKbCommand } from "../kb-command-service.js";
+import { executeProjectCommand } from "../project-service.js";
 
 export interface ToolContext {
   tools: { register(definition: unknown): () => void };
@@ -210,29 +211,30 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           exec,
         ) {
           const project = await root(ctx, args, exec);
-          const options = [
-            "read",
-            "--project",
-            project,
-            "--file",
-            args.file,
-            "--mode",
-            args.mode,
-          ];
-          if (args.query !== undefined) options.push("--query", args.query);
-          if (args.from !== undefined) options.push("--from", args.from);
-          if (args.to !== undefined) options.push("--to", args.to);
-          if (args.onlyHints !== undefined)
-            options.push("--only-hints", String(args.onlyHints));
-          if (args.limit !== undefined)
-            options.push("--limit", String(args.limit));
-          if (args.maxChars !== undefined)
-            options.push("--max-chars", String(args.maxChars));
-          if (args.context !== undefined)
-            options.push("--context", String(args.context));
-          if (args.cursor !== undefined)
-            options.push("--cursor", JSON.stringify(parseCursorInput(args.cursor)));
-          return { json: JSON.stringify(await runProject(host, options)) };
+          const cursor =
+            args.cursor !== undefined
+              ? parseCursorInput(args.cursor)
+              : undefined;
+          return {
+            json: JSON.stringify(
+              await executeProjectCommand(host, {
+                action: "read",
+                project,
+                file: args.file,
+                mode: args.mode,
+                from: args.from,
+                to: args.to,
+                ...(args.onlyHints === undefined
+                  ? {}
+                  : { onlyHints: args.onlyHints }),
+                query: args.query,
+                limit: args.limit,
+                maxChars: args.maxChars,
+                context: args.context,
+                cursor,
+              }),
+            ),
+          };
         },
       }),
     ),
@@ -270,17 +272,13 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           const project = await root(ctx, args, exec);
           return {
             json: JSON.stringify(
-              await runProject(host, [
-                "extract",
-                "--project",
+              await executeProjectCommand(host, {
+                action: "extract",
                 project,
-                "--tender",
-                args.tender,
-                "--draft",
-                args.draft,
-                "--ranges",
-                JSON.stringify(args.ranges),
-              ]),
+                tender: args.tender,
+                draft: args.draft,
+                ranges: args.ranges,
+              }),
             ),
           };
         },
@@ -313,15 +311,12 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           const project = await root(ctx, args, exec);
           return {
             json: JSON.stringify(
-              await runProject(host, [
-                "edit",
-                "--project",
+              await executeProjectCommand(host, {
+                action: "edit",
                 project,
-                "--draft",
-                args.draft,
-                "--ops",
-                JSON.stringify(args.ops),
-              ]),
+                draft: args.draft,
+                ops: args.ops,
+              }),
             ),
           };
         },
@@ -367,19 +362,14 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           const project = await root(ctx, args, exec);
           return {
             json: JSON.stringify(
-              await runProject(host, [
-                "check",
-                "--project",
+              await executeProjectCommand(host, {
+                action: "check",
                 project,
-                ...(args.draft ? ["--draft", args.draft] : []),
-                ...(args.group ? ["--group", args.group] : []),
-                ...(args.offset === undefined
-                  ? []
-                  : ["--offset", String(args.offset)]),
-                ...(args.limit === undefined
-                  ? []
-                  : ["--limit", String(args.limit)]),
-              ]),
+                ...(args.draft ? { draft: args.draft } : {}),
+                ...(args.group ? { group: args.group } : {}),
+                ...(args.offset === undefined ? {} : { offset: args.offset }),
+                ...(args.limit === undefined ? {} : { limit: args.limit }),
+              }),
             ),
           };
         },
@@ -450,15 +440,12 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             }
             return {
               json: JSON.stringify(
-                await runProject(host, [
-                  "requirements",
-                  "--project",
+                await executeProjectCommand(host, {
+                  action: "requirements",
                   project,
-                  "--action",
-                  args.action,
-                  "--items",
-                  JSON.stringify(args.items),
-                ]),
+                  subAction: args.action,
+                  items: args.items,
+                }),
               ),
             };
           }
@@ -467,18 +454,17 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
               "action=list 为只读，不接受 items；保存请改用 action=save。",
             );
           }
-          const options = [
-            "requirements",
-            "--project",
-            project,
-            "--action",
-            "list",
-          ];
-          if (args.offset !== undefined)
-            options.push("--offset", String(args.offset));
-          if (args.limit !== undefined)
-            options.push("--limit", String(args.limit));
-          return { json: JSON.stringify(await runProject(host, options)) };
+          return {
+            json: JSON.stringify(
+              await executeProjectCommand(host, {
+                action: "requirements",
+                project,
+                subAction: "list",
+                ...(args.offset === undefined ? {} : { offset: args.offset }),
+                ...(args.limit === undefined ? {} : { limit: args.limit }),
+              }),
+            ),
+          };
         },
       }),
     ),
@@ -561,13 +547,11 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             }
             return {
               json: JSON.stringify(
-                await runProject(host, [
-                  "outline",
-                  "--project",
+                await executeProjectCommand(host, {
+                  action: "outline",
                   project,
-                  "--action",
-                  "get",
-                ]),
+                  subAction: "get",
+                }),
               ),
             };
           }
@@ -586,17 +570,13 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             }
             return {
               json: JSON.stringify(
-                await runProject(host, [
-                  "outline",
-                  "--project",
+                await executeProjectCommand(host, {
+                  action: "outline",
                   project,
-                  "--action",
-                  "save",
-                  "--volumes",
-                  JSON.stringify(args.volumes),
-                  "--nodes",
-                  JSON.stringify(args.nodes),
-                ]),
+                  subAction: "save",
+                  volumes: args.volumes,
+                  nodes: args.nodes,
+                }),
               ),
             };
           }
@@ -614,26 +594,24 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
               "action=patch 至少需提供 upsertNodes、removeNodeIds 或 updateVolumes 之一。",
             );
           }
-          const options = [
-            "outline",
-            "--project",
-            project,
-            "--action",
-            "patch",
-          ];
-          if (args.upsertNodes !== undefined) {
-            options.push("--upsert-nodes", JSON.stringify(args.upsertNodes));
-          }
-          if (args.removeNodeIds !== undefined) {
-            options.push(
-              "--remove-node-ids",
-              JSON.stringify(args.removeNodeIds),
-            );
-          }
-          if (args.updateVolumes !== undefined) {
-            options.push("--update-volumes", JSON.stringify(args.updateVolumes));
-          }
-          return { json: JSON.stringify(await runProject(host, options)) };
+          return {
+            json: JSON.stringify(
+              await executeProjectCommand(host, {
+                action: "outline",
+                project,
+                subAction: "patch",
+                ...(args.upsertNodes !== undefined
+                  ? { upsertNodes: args.upsertNodes }
+                  : {}),
+                ...(args.removeNodeIds !== undefined
+                  ? { removeNodeIds: args.removeNodeIds }
+                  : {}),
+                ...(args.updateVolumes !== undefined
+                  ? { updateVolumes: args.updateVolumes }
+                  : {}),
+              }),
+            ),
+          };
         },
       }),
     ),
@@ -682,13 +660,11 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             }
             return {
               json: JSON.stringify(
-                await runProject(host, [
-                  "typography",
-                  "--project",
+                await executeProjectCommand(host, {
+                  action: "typography",
                   project,
-                  "--action",
-                  args.action,
-                ]),
+                  subAction: args.action,
+                }),
               ),
             };
           }
@@ -704,15 +680,12 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           );
           return {
             json: JSON.stringify(
-              await runProject(host, [
-                "typography",
-                "--project",
+              await executeProjectCommand(host, {
+                action: "typography",
                 project,
-                "--action",
-                "save",
-                "--spec",
-                JSON.stringify(parsedSpec),
-              ]),
+                subAction: "save",
+                spec: parsedSpec,
+              }),
             ),
           };
         },
@@ -720,22 +693,27 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
     ),
   );
 
-  const kbArgs = async (args: Common, exec: Execution): Promise<string[]> => {
+  const kbTarget = async (
+    args: Common,
+    exec: Execution,
+  ): Promise<{ project?: string; vaultId?: string; referenceDate?: string }> => {
     exec.signal.throwIfAborted();
-    const values: string[] = [];
+    const target: { project?: string; vaultId?: string; referenceDate?: string } = {};
     if (exec.agent !== undefined || args.project !== undefined) {
       const directory = await root(ctx, args, exec);
       if (
         args.project !== undefined ||
         args.vaultId === undefined ||
         (await host.stat(host.joinPath(directory, "seal-project.json"))).exists
-      )
-        values.push("--project", directory);
+      ) {
+        target.project = directory;
+      }
     }
-    if (args.vaultId !== undefined) values.push("--vault", args.vaultId);
-    if (args.referenceDate !== undefined)
-      values.push("--reference-date", args.referenceDate);
-    return values;
+    if (args.vaultId !== undefined) target.vaultId = args.vaultId;
+    if (args.referenceDate !== undefined) {
+      target.referenceDate = args.referenceDate;
+    }
+    return target;
   };
   const commonParameters = {
     project: {
@@ -816,22 +794,29 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           },
           exec,
         ) {
-          const values = ["search", ...(await kbArgs(args, exec))];
-          if (args.query !== undefined) values.push("--query", args.query);
-          if (args.batchId !== undefined) values.push("--batch", args.batchId);
-          if (args.after !== undefined) values.push("--after", args.after);
-          if (args.type !== undefined) values.push("--type", args.type);
-          if (args.tags !== undefined)
-            values.push("--tags", JSON.stringify(args.tags));
-          if (args.validity !== undefined)
-            values.push("--validity", args.validity);
-          if (args.inclusion !== undefined)
-            values.push("--inclusion", args.inclusion);
-          if (args.reuseMode !== undefined)
-            values.push("--reuse-mode", args.reuseMode);
-          if (args.limit !== undefined)
-            values.push("--limit", String(args.limit));
-          return { json: JSON.stringify(await runKnowledgeBase(host, values)) };
+          return {
+            json: JSON.stringify(
+              await executeKbCommand(host, {
+                command: "search",
+                ...(await kbTarget(args, exec)),
+                ...(args.query === undefined ? {} : { query: args.query }),
+                ...(args.batchId === undefined ? {} : { batch: args.batchId }),
+                ...(args.after === undefined ? {} : { after: args.after }),
+                ...(args.type === undefined ? {} : { type: args.type }),
+                ...(args.tags === undefined ? {} : { tags: args.tags }),
+                ...(args.validity === undefined
+                  ? {}
+                  : { validity: args.validity }),
+                ...(args.inclusion === undefined
+                  ? {}
+                  : { inclusion: args.inclusion }),
+                ...(args.reuseMode === undefined
+                  ? {}
+                  : { reuseMode: args.reuseMode }),
+                ...(args.limit === undefined ? {} : { limit: args.limit }),
+              }),
+            ),
+          };
         },
       }),
     ),
@@ -873,17 +858,23 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           },
           exec,
         ) {
-          const values = ["get", ...(await kbArgs(args, exec))];
-          if (args.subject) values.push("--subject");
-          else if (args.id !== undefined) values.push("--id", args.id);
-          else
+          const target = await kbTarget(args, exec);
+          if (!args.subject && args.id === undefined) {
             throw new Error(
               "请提供 id 或设 subject=true 读取主体档案。",
             );
-          if (args.kind !== undefined) values.push("--kind", args.kind);
-          if (args.offset !== undefined)
-            values.push("--offset", String(args.offset));
-          return { json: JSON.stringify(await runKnowledgeBase(host, values)) };
+          }
+          return {
+            json: JSON.stringify(
+              await executeKbCommand(host, {
+                command: "get",
+                ...target,
+                ...(args.subject ? { subject: true } : { id: args.id! }),
+                ...(args.kind === undefined ? {} : { kind: args.kind }),
+                ...(args.offset === undefined ? {} : { offset: args.offset }),
+              }),
+            ),
+          };
         },
       }),
     ),
@@ -981,12 +972,11 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           };
           return {
             json: JSON.stringify(
-              await runKnowledgeBase(host, [
-                "save",
-                ...(await kbArgs(args, exec)),
-                "--data",
-                JSON.stringify(data),
-              ]),
+              await executeKbCommand(host, {
+                command: "save",
+                ...(await kbTarget(args, exec)),
+                data: data as SaveInput & { filePath?: string },
+              }),
             ),
           };
         },
@@ -1026,15 +1016,16 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             throw new Error(
               "files 必须为非空文件或文件夹路径列表；请至少传入 1 个路径。",
             );
-          const values = [
-            "ingest",
-            ...(await kbArgs(args, exec)),
-            "--files",
-            JSON.stringify(args.files),
-          ];
-          if (args.limit !== undefined)
-            values.push("--limit", String(args.limit));
-          return { json: JSON.stringify(await runKnowledgeBase(host, values)) };
+          return {
+            json: JSON.stringify(
+              await executeKbCommand(host, {
+                command: "ingest",
+                ...(await kbTarget(args, exec)),
+                files: args.files,
+                ...(args.limit === undefined ? {} : { limit: args.limit }),
+              }),
+            ),
+          };
         },
       }),
     ),

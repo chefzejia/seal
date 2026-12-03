@@ -1,17 +1,17 @@
 import fs from "node:fs/promises";
 import path from "node:path";
 import { homedir } from "node:os";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import type { HostPort } from "../../core/host.js";
 import {
   clearTypographyFile,
+  executeProjectCommand,
+  executeProjectCommandUnlocked,
   readProjectSnapshot,
-  runProject,
-  runProjectUnlocked,
+  serializedProject,
   writeOutlineFile,
-} from "../cli/project-v2.js";
-import { serializedProject } from "../cli/project-operations.js";
-import { runKnowledgeBase } from "../cli/kb.js";
+} from "../project-service.js";
+import { executeKbCommand } from "../kb-command-service.js";
 import { KnowledgeBase } from "../../core/kb/index.js";
 import type {
   KbEntry,
@@ -320,19 +320,92 @@ export class WorkbenchHost {
         return `${label}:err`;
       }
     };
+    const MAX_DEPTH = 64;
+    const MAX_ENTRIES = 100_000;
     const dirTag = async (label: string, dir: string): Promise<string> => {
-      let names: string[];
-      try {
-        names = (await fs.readdir(dir)).sort();
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT")
-          return `${label}:-`;
-        return `${label}:err`;
+      const hasher = createHash("sha256");
+      const visitedDirs = new Set<string>();
+      let count = 0;
+      let truncated = false;
+      const pushEntry = (token: string) => {
+        hasher.update(token);
+        hasher.update("\0");
+      };
+      const walk = async (
+        prefix: string,
+        currentDir: string,
+        depth: number,
+      ): Promise<void> => {
+        let dirStat;
+        try {
+          dirStat = await fs.lstat(currentDir);
+        } catch (error) {
+          pushEntry(
+            (error as NodeJS.ErrnoException).code === "ENOENT"
+              ? `${prefix}:-`
+              : `${prefix}:err`,
+          );
+          return;
+        }
+        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+          pushEntry(`${prefix}:non-dir:${dirStat.size}:${Math.trunc(dirStat.mtimeMs)}`);
+          return;
+        }
+        const dirKey = `${dirStat.dev}:${dirStat.ino}`;
+        if (visitedDirs.has(dirKey)) {
+          pushEntry(`${prefix}:cycle`);
+          return;
+        }
+        visitedDirs.add(dirKey);
+
+        let names: string[];
+        try {
+          names = (await fs.readdir(currentDir)).sort();
+        } catch (error) {
+          pushEntry(
+            (error as NodeJS.ErrnoException).code === "ENOENT"
+              ? `${prefix}:-`
+              : `${prefix}:err`,
+          );
+          return;
+        }
+        for (const name of names) {
+          if (count >= MAX_ENTRIES) {
+            truncated = true;
+            break;
+          }
+          count++;
+          const rel = `${prefix}/${name}`;
+          const full = path.join(currentDir, name);
+          try {
+            const st = await fs.lstat(full);
+            if (st.isSymbolicLink()) {
+              pushEntry(`${rel}:link:${st.size}:${Math.trunc(st.mtimeMs)}`);
+            } else if (st.isDirectory()) {
+              if (depth >= MAX_DEPTH) {
+                truncated = true;
+                pushEntry(`${rel}:dir-depth-limit`);
+              } else {
+                pushEntry(`${rel}:dir`);
+                await walk(rel, full, depth + 1);
+              }
+            } else {
+              pushEntry(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
+            }
+          } catch (error) {
+            pushEntry(
+              (error as NodeJS.ErrnoException).code === "ENOENT"
+                ? `${rel}:-`
+                : `${rel}:err`,
+            );
+          }
+        }
+      };
+      await walk(label, dir, 0);
+      if (truncated) {
+        pushEntry(`${label}:unbounded:${randomUUID()}`);
       }
-      const tags = await Promise.all(
-        names.map((name) => statTag(`${label}/${name}`, path.join(dir, name))),
-      );
-      return `${label}[${tags.join(",")}]`;
+      return `${label}:${hasher.digest("hex")}`;
     };
     const anchorPath = await this.host.ledgerAnchorPath?.(root, false);
     let linkedVaultId: string | null = null;
@@ -522,27 +595,24 @@ export class WorkbenchHost {
     const kbRoot = knowledgeBasesRoot();
     assertKnowledgeBaseTree(kbRoot);
     return serializedKnowledgeBase(kbRoot, async () => {
-      const args = [
-        "init",
-        "--root",
-        root,
-        "--name",
-        projectName,
-        "--deadline",
-        deadline,
-        "--workflow-mode",
-        workflowMode,
-        ...files.flatMap((file) => ["--tender", file]),
-      ];
       let vaultName: string | null = null;
+      let vaultId: string | undefined;
       if (typeof input.vaultId === "string" && input.vaultId) {
         const metadata = await new KnowledgeBase(this.host, kbRoot).metadata(
           input.vaultId,
         );
         vaultName = metadata.name;
-        args.push("--vault", input.vaultId);
+        vaultId = input.vaultId;
       }
-      const project = await runProject(this.host, args);
+      const project = await executeProjectCommand(this.host, {
+        action: "init",
+        root,
+        name: projectName,
+        deadline,
+        workflowMode,
+        tenders: files,
+        ...(vaultId !== undefined ? { vaultId } : {}),
+      });
       return { id, root, project, vaultName };
     });
   }
@@ -840,17 +910,12 @@ export class WorkbenchHost {
             typeof input.value === "string"
               ? input.value
               : required(input.value, "修改内容");
-        await runProjectUnlocked(this.host, [
-          "edit",
-          "--project",
-          root,
-          "--draft",
-          row.draft,
-          "--ops",
-          JSON.stringify([
-            { op: "replace", at: row.address, find: row.value, value },
-          ]),
-        ]);
+        await executeProjectCommandUnlocked(this.host, {
+          action: "edit",
+          project: root,
+          draft: row.draft,
+          ops: [{ op: "replace", at: row.address, find: row.value, value }],
+        });
         return { saved: true };
       }
       if (action === "finalize") throw new Error("请使用独立的项目定稿操作");
@@ -2058,11 +2123,10 @@ export class WorkbenchHost {
   async kb(input: Record<string, unknown>) {
     const action = required(input.action, "知识库操作");
     if (action === "create")
-      return runKnowledgeBase(this.host, [
-        "init",
-        "--name",
-        required(input.name, "知识库名称"),
-      ]);
+      return executeKbCommand(this.host, {
+        command: "init",
+        name: required(input.name, "知识库名称"),
+      });
     const vaultId = required(input.vaultId, "知识库"),
       root = knowledgeBasesRoot();
     assertKnowledgeBaseTree(root);
@@ -2143,13 +2207,11 @@ export class WorkbenchHost {
       return { entry, revision: sha256Hex(JSON.stringify(entry)) };
     }
     if (action === "ingest")
-      return runKnowledgeBase(this.host, [
-        "ingest",
-        "--vault",
+      return executeKbCommand(this.host, {
+        command: "ingest",
         vaultId,
-        "--files",
-        JSON.stringify(fileList(input.files)),
-      ]);
+        files: fileList(input.files),
+      });
     if (action === "save")
       return serializedKnowledgeBase(root, async () => {
         const data = input.data as {
@@ -2418,23 +2480,19 @@ export class WorkbenchHost {
       });
     }
     if (action === "search")
-      return runKnowledgeBase(this.host, [
-        "search",
-        "--vault",
+      return executeKbCommand(this.host, {
+        command: "search",
         vaultId,
-        "--reference-date",
-        new Date().toISOString().slice(0, 10),
-        "--query",
-        typeof input.query === "string" ? input.query : "",
-        "--limit",
-        "100",
+        referenceDate: new Date().toISOString().slice(0, 10),
+        query: typeof input.query === "string" ? input.query : "",
+        limit: 100,
         ...(typeof input.type === "string" && input.type
-          ? ["--type", input.type]
-          : []),
+          ? { type: input.type }
+          : {}),
         ...(typeof input.validity === "string" && input.validity
-          ? ["--validity", input.validity]
-          : []),
-      ]);
+          ? { validity: input.validity }
+          : {}),
+      });
     throw new Error("知识库操作无效");
   }
 

@@ -83,19 +83,30 @@ export function sha256Hex(input: string | Uint8Array): string {
     .join("");
 }
 
-async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
-  const ds = new DecompressionStream("deflate-raw");
-  const writer = ds.writable.getWriter();
-  writer.write(compressed as unknown as BufferSource);
-  writer.close();
-  const reader = ds.readable.getReader();
+async function runTransform(
+  stream: TransformStream<Uint8Array, Uint8Array>,
+  input: Uint8Array,
+): Promise<Uint8Array> {
+  const writer = stream.writable.getWriter();
+  const reader = stream.readable.getReader();
+  const writeDone = (async () => {
+    await writer.write(input);
+    await writer.close();
+  })();
+  // Attach noop catch so reader errors before awaiting writeDone never emit unhandledRejection.
+  writeDone.catch(() => {});
   const chunks: Uint8Array[] = [];
   let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.length;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      chunks.push(value);
+      total += value.length;
+    }
+    await writeDone;
+  } finally {
+    reader.releaseLock();
   }
   const out = new Uint8Array(total);
   let offset = 0;
@@ -106,27 +117,24 @@ async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
   return out;
 }
 
+async function inflateRaw(compressed: Uint8Array): Promise<Uint8Array> {
+  return runTransform(
+    new DecompressionStream("deflate-raw") as unknown as TransformStream<
+      Uint8Array,
+      Uint8Array
+    >,
+    compressed,
+  );
+}
+
 async function deflateRaw(raw: Uint8Array): Promise<Uint8Array> {
-  const cs = new CompressionStream("deflate-raw");
-  const writer = cs.writable.getWriter();
-  writer.write(raw as unknown as BufferSource);
-  writer.close();
-  const reader = cs.readable.getReader();
-  const chunks: Uint8Array[] = [];
-  let total = 0;
-  while (true) {
-    const { done, value } = await reader.read();
-    if (done) break;
-    chunks.push(value);
-    total += value.length;
-  }
-  const out = new Uint8Array(total);
-  let offset = 0;
-  for (const c of chunks) {
-    out.set(c, offset);
-    offset += c.length;
-  }
-  return out;
+  return runTransform(
+    new CompressionStream("deflate-raw") as unknown as TransformStream<
+      Uint8Array,
+      Uint8Array
+    >,
+    raw,
+  );
 }
 
 export async function readZip(zipBytes: Uint8Array): Promise<Map<string, Uint8Array>> {
