@@ -8,6 +8,7 @@ import {
   type MarkdownInline,
 } from "../src/workbench/markdown-view.js";
 import { zh, en } from "../src/shells/dsh/client-locale.js";
+import { readDshClientSources } from "./helpers/client-sources.js";
 
 function flattenText(inlines: readonly MarkdownInline[]): string {
   return inlines
@@ -138,10 +139,7 @@ test("parseMarkdownBlocks strips unsafe HTML and non-HTTP(S) link protocols", ()
 });
 
 test("client UI avoids dangerouslySetInnerHTML and defines drawer/markdown locale strings", async () => {
-  const clientSource = await fs.readFile(
-    path.resolve("src/shells/dsh/client.ts"),
-    "utf8",
-  );
+  const clientSource = await readDshClientSources();
   assert.ok(
     !clientSource.includes("dangerouslySetInnerHTML"),
     "client.ts must render Markdown via pure React elements, never dangerouslySetInnerHTML",

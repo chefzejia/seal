@@ -21,6 +21,7 @@ import {
 } from "../src/workbench/knowledge.js";
 import { buildOutlineView } from "../src/workbench/outline.js";
 import { zh, en } from "../src/shells/dsh/client-locale.js";
+import { readDshClientSources } from "./helpers/client-sources.js";
 
 const enc = new TextEncoder();
 
@@ -799,7 +800,7 @@ test("slice2b locale & client wiring: zh/en keys match and client exposes policy
     assert.ok(en[key as keyof typeof en].trim().length > 0, `en.${key}`);
   }
 
-  const clientSrc = await fs.readFile(path.resolve("src/shells/dsh/client.ts"), "utf8");
+  const clientSrc = await readDshClientSources();
   assert.match(clientSrc, /action:\s*"set_policy"/);
   assert.match(clientSrc, /"outline_exclude_kb"/);
   assert.match(clientSrc, /"outline_restore_kb"/);

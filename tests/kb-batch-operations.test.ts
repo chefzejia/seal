@@ -15,6 +15,7 @@ import {
 } from "../src/workbench/knowledge.js";
 import { en, zh } from "../src/shells/dsh/client-locale.js";
 import type { HealthReport, KbEntry } from "../src/core/kb/types.js";
+import { readDshClientSources } from "./helpers/client-sources.js";
 
 async function createSandbox(t: TestContext, prefix: string) {
   await fs.mkdir(".tmp", { recursive: true });
@@ -310,7 +311,7 @@ test("workbench-host & client wiring: batch_set_policy and batch_verify endpoint
   assert.equal(resVerify.verified, 1);
   assert.equal((await kb.get(vault.vaultId, "record", rec1.id)).verified, true);
 
-  const clientSrc = await fs.readFile("src/shells/dsh/client.ts", "utf8");
+  const clientSrc = await readDshClientSources();
   assert.match(clientSrc, /action:\s*"batch_set_policy"/);
   assert.match(clientSrc, /action:\s*"batch_verify"/);
   assert.deepEqual(Object.keys(zh).sort(), Object.keys(en).sort());

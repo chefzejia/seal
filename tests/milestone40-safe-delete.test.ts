@@ -20,6 +20,7 @@ import {
   type InlineDeleteState,
 } from "../src/workbench/knowledge.js";
 import { packageDocument, paragraph } from "./fixtures/layout-matrix.js";
+import { readDshClientSources } from "./helpers/client-sources.js";
 
 const VALID_PNG_BYTES = Buffer.from(
   "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg==",
@@ -661,7 +662,7 @@ test("workbench helpers, locale parity, and client safety invariants for safe de
     "Import batch deleted (2 slices, 0 copies removed, 1 referenced files preserved).",
   );
 
-  const clientSource = await fs.readFile(path.resolve("src/shells/dsh/client.ts"), "utf8");
+  const clientSource = await readDshClientSources();
   assert.doesNotMatch(clientSource, /dangerouslySetInnerHTML/);
   assert.match(clientSource, /createInlineDeleteController/);
   assert.match(clientSource, /delete_batch/);
