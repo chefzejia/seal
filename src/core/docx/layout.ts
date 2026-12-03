@@ -1,6 +1,6 @@
-import { xmlAttributes } from './outline.js';
+import { childElementIndex, parseWordStyleIndex, resolveStyleChain } from './styles.js';
 import { editableText } from './visible-surgery.js';
-import { xmlElements, type XmlElement } from './xml.js';
+import { xmlAttributes, xmlElements } from './xml.js';
 import { paragraphLayout } from './layout-paragraph.js';
 
 export const CAPTION_HALF_POINTS = 20;
@@ -33,23 +33,24 @@ export function layoutBox(documentXml: string, position: number, options: { styl
     const unequal = attributes(cols).get('w:equalWidth') === '0' || attributes(cols).get('w:equalWidth') === 'false';
     width = unequal && columnNodes.length ? Math.min(width, Math.max(1, Math.min(...columnNodes.map(index => number(index, 'w:w', width))))) : Math.max(1, (width - number(cols, 'w:space', 720) * (count - 1)) / count);
   }
-  const styleXml = options.stylesXml ?? '', styles = styleXml ? xmlElements(styleXml) : [];
-  const styleAttributes = (node: XmlElement) => xmlAttributes(styleXml, node);
-  const styleById = new Map(styles.flatMap((node, index) => node.name === 'w:style' && styleAttributes(node).get('w:type') === 'table' ? [[styleAttributes(node).get('w:styleId') ?? '', index] as const] : []));
-  const defaultStyle = styles.findIndex(node => node.name === 'w:style' && styleAttributes(node).get('w:type') === 'table' && ['1', 'true', 'on'].includes(styleAttributes(node).get('w:default') ?? ''));
-  const styleMargins = (index: number, edge: string, seen = new Set<number>()): number | undefined => {
-    if (index < 0 || seen.has(index)) return undefined;
-    seen.add(index);
-    const direct = styles.findIndex(node => node.parent === index && node.name === 'w:tblPr');
-    const margin = styles.findIndex(node => node.parent === direct && node.name === 'w:tblCellMar');
-    const value = styles.find(node => node.parent === margin && [edge, edge === 'w:left' ? 'w:start' : edge === 'w:right' ? 'w:end' : edge].includes(node.name));
-    if (value) {
-      const attr = styleAttributes(value), amount = Number(attr.get('w:w'));
-      if (attr.get('w:type') === 'nil') return 0;
-      if ((!attr.has('w:type') || attr.get('w:type') === 'dxa') && Number.isFinite(amount)) return Math.max(0, amount);
+  const styleXml = options.stylesXml ?? '', styleIndex = parseWordStyleIndex(styleXml);
+  const defaultTableStyleId = styleIndex.defaultStyleIdByType.get('table');
+  const styleMargins = (styleId: string | undefined, edge: string): number | undefined => {
+    if (!styleId) return undefined;
+    const chain = resolveStyleChain(styleIndex, styleId, 'table', { onCycle: 'break' });
+    const altEdge = edge === 'w:left' ? 'w:start' : edge === 'w:right' ? 'w:end' : edge;
+    for (let i = chain.length - 1; i >= 0; i--) {
+      const marginIdx = childElementIndex(styleIndex.elements, styleIndex.children, chain[i].tblPrIndex, 'w:tblCellMar');
+      if (marginIdx < 0) continue;
+      for (const childIdx of styleIndex.children[marginIdx]) {
+        const node = styleIndex.elements[childIdx];
+        if (node.name !== edge && node.name !== altEdge) continue;
+        const attr = xmlAttributes(styleXml, node), amount = Number(attr.get('w:w'));
+        if (attr.get('w:type') === 'nil') return 0;
+        if ((!attr.has('w:type') || attr.get('w:type') === 'dxa') && Number.isFinite(amount)) return Math.max(0, amount);
+      }
     }
-    const based = styles.find(node => node.parent === index && node.name === 'w:basedOn');
-    return based ? styleMargins(styleById.get(styleAttributes(based).get('w:val') ?? '') ?? -1, edge, seen) : undefined;
+    return undefined;
   };
   const cells = nodes.flatMap((node, index) => node.name === 'w:tc' && node.start < position && position < node.end ? [index] : []);
   const cellMargins = (cell: number, edge: string): number => {
@@ -62,8 +63,8 @@ export function layoutBox(documentXml: string, position: number, options: { styl
       const type = attributes(edgeIndex).get('w:type');
       return type === 'nil' ? 0 : !type || type === 'dxa' ? Math.max(0, number(edgeIndex, 'w:w')) : undefined;
     };
-    const style = styleById.get(attributes(child(properties, 'w:tblStyle')).get('w:val') ?? '') ?? -1;
-    return marginValue(child(cellProperties, 'w:tcMar')) ?? marginValue(child(properties, 'w:tblCellMar')) ?? styleMargins(style, `w:${edge}`) ?? styleMargins(defaultStyle, `w:${edge}`) ?? (edge === 'left' || edge === 'right' ? 120 : 0);
+    const styleId = attributes(child(properties, 'w:tblStyle')).get('w:val');
+    return marginValue(child(cellProperties, 'w:tcMar')) ?? marginValue(child(properties, 'w:tblCellMar')) ?? styleMargins(styleId, `w:${edge}`) ?? styleMargins(defaultTableStyleId, `w:${edge}`) ?? (edge === 'left' || edge === 'right' ? 120 : 0);
   };
   const constraints: Array<{ cell: number; width: number; height: number }> = [];
   const cellContentWidth = (cell: number, outer: number): number => {

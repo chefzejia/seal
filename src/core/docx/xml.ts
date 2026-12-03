@@ -202,7 +202,14 @@ const STRIPPED_BODY_PPR_TAGS = new Set([
   'w:pPrChange',
 ]);
 
-const PPR_CHILD_ORDER = new Map<string, number>([
+export function xmlAttributes(xml: string, element: XmlElement): Map<string, string> {
+  return new Map(
+    [...xml.slice(element.start, element.openEnd).matchAll(/([A-Za-z_][\w:.-]*)\s*=\s*(["'])([\s\S]*?)\2/g)]
+      .map(match => [match[1], unescapeXml(match[3])]),
+  );
+}
+
+export const PPR_CHILD_ORDER = new Map<string, number>([
   ['w:pStyle', 0], ['w:keepNext', 1], ['w:keepLines', 2], ['w:pageBreakBefore', 3],
   ['w:framePr', 4], ['w:widowControl', 5], ['w:numPr', 6], ['w:suppressLineNumbers', 7],
   ['w:pBdr', 8], ['w:shd', 9], ['w:tabs', 10], ['w:suppressAutoHyphens', 11],

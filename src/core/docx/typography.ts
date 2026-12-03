@@ -1,6 +1,5 @@
 import type { ImageAlignment } from "./image-insert.js";
-import { xmlAttributes } from "./outline.js";
-import { assertXmlCharacters, escapeXml, xmlElements } from "./xml.js";
+import { assertXmlCharacters, escapeXml, PPR_CHILD_ORDER, xmlAttributes, xmlElements } from "./xml.js";
 import { sha256Hex } from "./zip.js";
 
 export const TYPOGRAPHY_FORMAT = "seal-typography-1" as const;
@@ -500,45 +499,6 @@ export function buildParagraphPrXml(
 
   return parts.length > 0 ? `<w:pPr>${parts.join("")}</w:pPr>` : "";
 }
-
-const PPR_CHILD_ORDER = new Map<string, number>([
-  ["w:pStyle", 0],
-  ["w:keepNext", 1],
-  ["w:keepLines", 2],
-  ["w:pageBreakBefore", 3],
-  ["w:framePr", 4],
-  ["w:widowControl", 5],
-  ["w:numPr", 6],
-  ["w:suppressLineNumbers", 7],
-  ["w:pBdr", 8],
-  ["w:shd", 9],
-  ["w:tabs", 10],
-  ["w:suppressAutoHyphens", 11],
-  ["w:kinsoku", 12],
-  ["w:wordWrap", 13],
-  ["w:overflowPunct", 14],
-  ["w:topLinePunct", 15],
-  ["w:autoSpaceDE", 16],
-  ["w:autoSpaceDN", 17],
-  ["w:bidi", 18],
-  ["w:adjustRightInd", 19],
-  ["w:snapToGrid", 20],
-  ["w:spacing", 21],
-  ["w:ind", 22],
-  ["w:contextualSpacing", 23],
-  ["w:mirrorIndents", 24],
-  ["w:suppressOverlap", 25],
-  ["w:jc", 26],
-  ["w:textDirection", 27],
-  ["w:textAlignment", 28],
-  ["w:textboxTightWrap", 29],
-  ["w:outlineLvl", 30],
-  ["w:divId", 31],
-  ["w:cnfStyle", 32],
-  ["w:rPr", 33],
-  ["w:sectPr", 34],
-  ["w:pPrChange", 35],
-]);
 
 const RPR_CHILD_ORDER = new Map<string, number>([
   ["w:rStyle", 0],

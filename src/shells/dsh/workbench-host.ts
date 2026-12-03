@@ -61,12 +61,10 @@ import { finalizeDraftMarkers } from "../../core/bid/finalize.js";
 import { checkIdentity } from "../../core/bid/check.js";
 import { invalidDates } from "../../core/bid/dates.js";
 import { readableParagraphs } from "../../core/docx/read-document.js";
-import { outline, xmlAttributes } from "../../core/docx/outline.js";
-import {
-  resolveRelationshipTarget,
-  validatePackageStructure,
-} from "../../core/docx/package-structure.js";
-import { parseDocumentBody, xmlElements } from "../../core/docx/xml.js";
+import { outline } from "../../core/docx/outline.js";
+import { resolveStylesPartXml } from "../../core/docx/styles.js";
+import { validatePackageStructure } from "../../core/docx/package-structure.js";
+import { parseDocumentBody } from "../../core/docx/xml.js";
 import { validatePackageImages } from "../../core/docx/package-images.js";
 import { auditImageLayout } from "../../core/docx/layout.js";
 import { sealCopyRanges, sealRanges } from "../../core/docx/seal-ranges.js";
@@ -140,26 +138,7 @@ async function itemsFor(snapshot: Snapshot): Promise<ReviewItem[]> {
         blocks.set(`${volume.name}:${block.address}`, block.text);
       try {
         const docXml = decode(parts.get("word/document.xml")!);
-        const relsXml = parts.has("word/_rels/document.xml.rels")
-          ? decode(parts.get("word/_rels/document.xml.rels")!)
-          : "";
-        const stylesTarget = relsXml
-          ? xmlElements(relsXml)
-              .filter((el) => el.name.split(":").pop() === "Relationship")
-              .map((el) => xmlAttributes(relsXml, el))
-              .find(
-                (attrs) =>
-                  attrs.get("Type")?.split("/").pop() === "styles" &&
-                  attrs.get("TargetMode") !== "External",
-              )
-              ?.get("Target")
-          : undefined;
-        const stylesPath = stylesTarget
-          ? resolveRelationshipTarget("word/", stylesTarget)
-          : "word/styles.xml";
-        const stylesXml = parts.has(stylesPath)
-          ? decode(parts.get(stylesPath)!)
-          : "";
+        const stylesXml = resolveStylesPartXml(parts);
         const bodyBlocks = parseDocumentBody(docXml).blocks.filter(
           (block) => block.kind === "paragraph" || block.kind === "table",
         );

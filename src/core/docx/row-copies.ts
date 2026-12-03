@@ -1,7 +1,7 @@
 import { resolveAddress } from './addresses.js';
-import { styleChain, wordStyles, xmlAttributes } from './outline.js';
+import { parseWordStyleIndex, resolveStyleChain } from './styles.js';
 import { editableText, replaceVisibleRange } from './visible-surgery.js';
-import { assertXmlCharacters, escapeXml, extractFirstParagraphPr, extractFirstRunPr, injectHighlightYellow, parseRowCells, parseTableRows, setRunHighlight, xmlElements } from './xml.js';
+import { assertXmlCharacters, escapeXml, extractFirstParagraphPr, extractFirstRunPr, injectHighlightYellow, parseRowCells, parseTableRows, setRunHighlight, xmlAttributes, xmlElements } from './xml.js';
 
 /** Reuse an ordinary first paragraph; object-bearing paragraphs keep their own line. */
 export function fillEmptyCellParagraph(xml: string, run: string): string {
@@ -108,45 +108,28 @@ function isBoldTagOn(xml: string, start: number, openEnd: number): boolean {
 
 function resolveStyleChainBold(stylesXml: string, styleId: string | undefined, type: 'paragraph' | 'character' | 'table'): boolean | undefined {
   if (!stylesXml || !styleId) return undefined;
-  const parsed = wordStyles(stylesXml);
-  let chain: ReturnType<typeof styleChain>;
+  const styleIndex = parseWordStyleIndex(stylesXml);
+  let chain: ReturnType<typeof resolveStyleChain>;
   try {
-    chain = styleChain(parsed, styleId, type);
+    chain = resolveStyleChain(styleIndex, styleId, type, { onCycle: 'throw' });
   } catch {
     return undefined;
   }
   if (chain.length === 0) return undefined;
-  const elements = xmlElements(stylesXml);
-  const root = elements.findIndex(el => el.name === 'w:styles');
-  const styleNodeById = new Map<string, number>();
-  for (let i = 0; i < elements.length; i++) {
-    const el = elements[i];
-    if (el.parent === root && el.name === 'w:style') {
-      const attrs = xmlAttributes(stylesXml, el);
-      if ((attrs.get('w:type') ?? 'paragraph') === type) {
-        const id = attrs.get('w:styleId');
-        if (id) styleNodeById.set(id, i);
-      }
-    }
-  }
+  const { elements, children } = styleIndex;
   let bold: boolean | undefined;
-  const defaults = elements.findIndex(el => el.parent === root && el.name === 'w:docDefaults');
-  const defaultRPr = defaults >= 0 ? elements.findIndex(el => el.parent === elements.findIndex(d => d.parent === defaults && d.name === 'w:rPrDefault') && el.name === 'w:rPr') : -1;
   const inspectRPr = (rPrIdx: number) => {
     if (rPrIdx < 0) return;
-    for (let i = 0; i < elements.length; i++) {
-      const child = elements[i];
-      if (child.parent === rPrIdx && (child.name === 'w:b' || child.name === 'w:bCs')) {
+    for (const childIdx of children[rPrIdx]) {
+      const child = elements[childIdx];
+      if (child.name === 'w:b' || child.name === 'w:bCs') {
         bold = isBoldTagOn(stylesXml, child.start, child.openEnd);
       }
     }
   };
-  inspectRPr(defaultRPr);
+  inspectRPr(styleIndex.defaultRPrIndex);
   for (const item of chain) {
-    const nodeIdx = styleNodeById.get(item.id) ?? -1;
-    if (nodeIdx < 0) continue;
-    const rPrIdx = elements.findIndex(el => el.parent === nodeIdx && el.name === 'w:rPr');
-    inspectRPr(rPrIdx);
+    inspectRPr(item.rPrIndex);
   }
   return bold;
 }

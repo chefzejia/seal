@@ -1,29 +1,30 @@
-import { xmlAttributes } from './outline.js';
+import { childElementIndex, parseWordStyleIndex, resolveStyleChain } from './styles.js';
 import { editableText, visibleOffsetBefore } from './visible-surgery.js';
-import { xmlElements } from './xml.js';
+import { xmlAttributes, xmlElements, type XmlElement } from './xml.js';
 
 /** Effective paragraph geometry includes document defaults and per-attribute style inheritance. */
 export function paragraphLayout(xml:string,stylesXml:string) {
-  const nodes=xmlElements(xml),styles=xmlElements(stylesXml);
-  const child=(list:typeof nodes,parent:number,name:string)=>list.findIndex(node=>node.parent===parent&&node.name===name);
-  const attrs=(source:string,list:typeof nodes,index:number)=>index<0?new Map<string,string>():xmlAttributes(source,list[index]);
+  const nodes=xmlElements(xml),styleIndex=parseWordStyleIndex(stylesXml),styles=styleIndex.elements;
+  const child=(list:readonly XmlElement[],parent:number,name:string)=>parent<0?-1:list.findIndex(node=>node.parent===parent&&node.name===name);
+  const styleChild=(parent:number,name:string)=>childElementIndex(styles,styleIndex.children,parent,name);
+  const attrs=(source:string,list:readonly XmlElement[],index:number)=>index<0?new Map<string,string>():xmlAttributes(source,list[index]);
   const properties=(index:number,name:string)=>{
-    const result=new Map<string,string>(),merge=(source:string,list:typeof nodes,parent:number)=>{for(const [key,value]of attrs(source,list,child(list,parent,name)))result.set(key,value);};
-    const defaults=styles.findIndex(node=>node.name==='w:pPrDefault');merge(stylesXml,styles,child(styles,defaults,'w:pPr'));
+    const result=new Map<string,string>(),merge=(source:string,list:readonly XmlElement[],parent:number,pick:(p:number,n:string)=>number)=>{for(const [key,value]of attrs(source,list,pick(parent,name)))result.set(key,value);};
+    merge(stylesXml,styles,styleIndex.defaultPPrIndex,styleChild);
     const pPr=child(nodes,index,'w:pPr'),id=attrs(xml,nodes,child(nodes,pPr,'w:pStyle')).get('w:val');
-    const seen=new Set<number>(),chain:number[]=[];
-    const visit=(style:number)=>{if(style<0||seen.has(style))return;seen.add(style);const based=attrs(stylesXml,styles,child(styles,style,'w:basedOn')).get('w:val');if(based)visit(styles.findIndex((node,i)=>node.name==='w:style'&&attrs(stylesXml,styles,i).get('w:styleId')===based));chain.push(style);};
-    visit(styles.findIndex((node,i)=>node.name==='w:style'&&attrs(stylesXml,styles,i).get('w:type')==='paragraph'&&['1','true','on'].includes(attrs(stylesXml,styles,i).get('w:default')??'')));
-    if(id)visit(styles.findIndex((node,i)=>node.name==='w:style'&&attrs(stylesXml,styles,i).get('w:styleId')===id));
-    for(const style of chain)merge(stylesXml,styles,child(styles,style,'w:pPr'));merge(xml,nodes,pPr);
+    const defaultChain=resolveStyleChain(styleIndex,styleIndex.defaultStyleIdByType.get('paragraph'),'paragraph',{onCycle:'break'});
+    const explicitChain=id?resolveStyleChain(styleIndex,id,'paragraph',{onCycle:'break'}):[];
+    const seenIds=new Set(defaultChain.map(style=>style.id));
+    const chain=[...defaultChain,...explicitChain.filter(style=>!seenIds.has(style.id))];
+    for(const style of chain)merge(stylesXml,styles,style.pPrIndex,styleChild);merge(xml,nodes,pPr,(p,n)=>child(nodes,p,n));
     return {result,chain,pPr};
   };
   const font=(index:number)=>{
     const {chain,pPr}=properties(index,'w:ind'),values:number[]=[];
-    const add=(source:string,list:typeof nodes,parent:number)=>{const value=Number(attrs(source,list,child(list,parent,'w:sz')).get('w:val'));if(value>0)values.push(value*10);};
-    const defaults=styles.findIndex(node=>node.name==='w:rPrDefault');add(stylesXml,styles,child(styles,defaults,'w:rPr'));
-    for(const style of chain)add(stylesXml,styles,child(styles,style,'w:rPr'));add(xml,nodes,child(nodes,pPr,'w:rPr'));
-    for(const [i,node]of nodes.entries())if(node.name==='w:rPr'&&node.start>=nodes[index].start&&node.end<=nodes[index].end)add(xml,nodes,i);
+    const add=(source:string,list:readonly XmlElement[],parent:number,pick:(p:number,n:string)=>number)=>{const value=Number(attrs(source,list,pick(parent,'w:sz')).get('w:val'));if(value>0)values.push(value*10);};
+    add(stylesXml,styles,styleIndex.defaultRPrIndex,styleChild);
+    for(const style of chain)add(stylesXml,styles,style.rPrIndex,styleChild);add(xml,nodes,child(nodes,pPr,'w:rPr'),(p,n)=>child(nodes,p,n));
+    for(const [i,node]of nodes.entries())if(node.name==='w:rPr'&&node.start>=nodes[index].start&&node.end<=nodes[index].end)add(xml,nodes,i,(p,n)=>child(nodes,p,n));
     return values.length?Math.max(...values):220;
   };
   const insets=(index:number)=>{
@@ -37,16 +38,15 @@ export function paragraphLayout(xml:string,stylesXml:string) {
   const flag=(index:number,name:string)=>{
     const {chain,pPr}=properties(index,name);
     let active=false;
-    const apply=(source:string,list:typeof nodes,parent:number)=>{
-      const el=child(list,parent,name);
+    const apply=(source:string,list:readonly XmlElement[],parent:number,pick:(p:number,n:string)=>number)=>{
+      const el=pick(parent,name);
       if(el<0)return;
       const val=attrs(source,list,el).get('w:val');
       active=val===undefined||!/^(?:0|false|off)$/i.test(val);
     };
-    const defaults=styles.findIndex(node=>node.name==='w:pPrDefault');
-    apply(stylesXml,styles,child(styles,defaults,'w:pPr'));
-    for(const style of chain)apply(stylesXml,styles,child(styles,style,'w:pPr'));
-    apply(xml,nodes,pPr);
+    apply(stylesXml,styles,styleIndex.defaultPPrIndex,styleChild);
+    for(const style of chain)apply(stylesXml,styles,style.pPrIndex,styleChild);
+    apply(xml,nodes,pPr,(p,n)=>child(nodes,p,n));
     return active;
   };
   const keepNext=(index:number)=>flag(index,'w:keepNext');
