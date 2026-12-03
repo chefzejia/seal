@@ -94,3 +94,16 @@ export interface DeleteBatchResult {
   removedFiles: number;
   preservedFiles: number;
 }
+
+export interface BatchSetPolicyItem {
+  kind: 'record' | 'material';
+  id: string;
+}
+
+export interface BatchSetPolicyResult {
+  updated: number;
+}
+
+export interface BatchVerifyResult {
+  verified: number;
+}

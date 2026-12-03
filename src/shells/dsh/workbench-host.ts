@@ -2300,56 +2300,119 @@ export class WorkbenchHost {
         }
         return kb.save(vaultId, { ...data, fields: sanitizedFields }, "human");
       });
-    if (action === "set_policy") {
-      const kind = required(input.kind, "资料类型") as KbKind;
-      if (kind !== "record" && kind !== "material") {
-        throw new Error("只能设置证据记录或写作素材的策略");
-      }
-      const id = required(input.id, "资料编号");
-      const revision = required(input.revision, "修订版本");
-      const rawPolicy = input.policy;
-      if (!rawPolicy || typeof rawPolicy !== "object" || Array.isArray(rawPolicy)) {
-        throw new Error("知识库策略参数无效");
-      }
-      const policyObj = rawPolicy as Record<string, unknown>;
-      if (policyObj.inclusion !== "always" && policyObj.inclusion !== "on_demand") {
-        throw new Error("默认放入策略必须为 always 或 on_demand");
-      }
-      let reuseMode: KbReuseMode | undefined;
-      if (policyObj.reuseMode !== undefined) {
-        if (policyObj.reuseMode !== "adapt" && policyObj.reuseMode !== "verbatim") {
-          throw new Error("内容复用方式必须为 adapt 或 verbatim");
+    if (action === "set_policy" || action === "batch_set_policy") {
+      const parsePolicyInput = (
+        rawPolicy: unknown,
+        options: { requireInclusion: boolean; hasRecordTarget: boolean },
+      ) => {
+        if (!rawPolicy || typeof rawPolicy !== "object" || Array.isArray(rawPolicy)) {
+          throw new Error("知识库策略参数无效");
         }
-        if (kind === "record" && policyObj.reuseMode === "verbatim") {
-          throw new Error("证据记录不支持设为原文照搬");
+        const policyObj = rawPolicy as Record<string, unknown>;
+        for (const key of Object.keys(policyObj)) {
+          if (key !== "inclusion" && key !== "reuseMode" && key !== "applyWhen") {
+            throw new Error(`不支持的知识库策略字段：${key}`);
+          }
         }
-        reuseMode = policyObj.reuseMode;
-      }
-      let applyWhen: string | undefined;
-      if (policyObj.applyWhen !== undefined) {
-        if (typeof policyObj.applyWhen !== "string") {
-          throw new Error("适用条件必须为文本");
+        let inclusion: KbInclusionPolicy | undefined;
+        if (policyObj.inclusion !== undefined || options.requireInclusion) {
+          if (policyObj.inclusion !== "always" && policyObj.inclusion !== "on_demand") {
+            throw new Error("默认放入策略必须为 always 或 on_demand");
+          }
+          inclusion = policyObj.inclusion;
         }
-        const trimmed = policyObj.applyWhen.trim();
-        if (trimmed.length > 200) {
-          throw new Error("适用条件长度不能超过 200 字");
+        let reuseMode: KbReuseMode | undefined;
+        if (policyObj.reuseMode !== undefined) {
+          if (policyObj.reuseMode !== "adapt" && policyObj.reuseMode !== "verbatim") {
+            throw new Error("内容复用方式必须为 adapt 或 verbatim");
+          }
+          if (options.hasRecordTarget && policyObj.reuseMode === "verbatim") {
+            throw new Error("证据记录不支持设为原文照搬");
+          }
+          reuseMode = policyObj.reuseMode;
         }
-        applyWhen = trimmed;
-      }
-      const nextPolicy = {
-        inclusion: policyObj.inclusion as KbInclusionPolicy,
-        ...(reuseMode !== undefined ? { reuseMode } : {}),
-        ...(applyWhen !== undefined ? { applyWhen } : {}),
+        let applyWhen: string | undefined;
+        if (policyObj.applyWhen !== undefined) {
+          if (typeof policyObj.applyWhen !== "string") {
+            throw new Error("适用条件必须为文本");
+          }
+          const trimmed = policyObj.applyWhen.trim();
+          if (trimmed.length > 200) {
+            throw new Error("适用条件长度不能超过 200 字");
+          }
+          applyWhen = trimmed;
+        }
+        const nextPolicy = {
+          ...(inclusion !== undefined ? { inclusion } : {}),
+          ...(reuseMode !== undefined ? { reuseMode } : {}),
+          ...(applyWhen !== undefined ? { applyWhen } : {}),
+        };
+        if (Object.keys(nextPolicy).length === 0) {
+          throw new Error("至少需要指定一项知识库策略字段");
+        }
+        return nextPolicy;
       };
-      return serializedKnowledgeBase(root, async () => {
-        const kb = new KnowledgeBase(this.host, root);
-        const current = await kb.get(vaultId, kind, id);
-        if (sha256Hex(JSON.stringify(current)) !== revision) {
-          throw new Error("版本冲突：资料已变化，请刷新后重试");
+      if (action === "set_policy") {
+        const kind = required(input.kind, "资料类型") as KbKind;
+        if (kind !== "record" && kind !== "material") {
+          throw new Error("只能设置证据记录或写作素材的策略");
         }
-        const updated = await kb.setPolicy(vaultId, kind, id, nextPolicy);
-        return { entry: updated, revision: sha256Hex(JSON.stringify(updated)) };
+        const id = required(input.id, "资料编号");
+        const revision = required(input.revision, "修订版本");
+        const nextPolicy = parsePolicyInput(input.policy, {
+          requireInclusion: true,
+          hasRecordTarget: kind === "record",
+        });
+        return serializedKnowledgeBase(root, async () => {
+          const kb = new KnowledgeBase(this.host, root);
+          const current = await kb.get(vaultId, kind, id);
+          if (sha256Hex(JSON.stringify(current)) !== revision) {
+            throw new Error("版本冲突：资料已变化，请刷新后重试");
+          }
+          const updated = await kb.setPolicy(vaultId, kind, id, nextPolicy);
+          return { entry: updated, revision: sha256Hex(JSON.stringify(updated)) };
+        });
+      }
+      const rawItems = input.items;
+      if (!Array.isArray(rawItems) || rawItems.length === 0) {
+        throw new Error("请先选择要设置策略的知识库条目");
+      }
+      const items: Array<{ kind: "record" | "material"; id: string }> = [];
+      for (const rawItem of rawItems) {
+        if (!rawItem || typeof rawItem !== "object") {
+          throw new Error("批量策略条目参数无效");
+        }
+        const item = rawItem as Record<string, unknown>;
+        if (
+          (item.kind !== "record" && item.kind !== "material") ||
+          typeof item.id !== "string" ||
+          !item.id.trim()
+        ) {
+          throw new Error("批量策略条目必须包含有效的资料类型与编号");
+        }
+        items.push({ kind: item.kind, id: item.id.trim() });
+      }
+      const nextPolicy = parsePolicyInput(input.policy, {
+        requireInclusion: false,
+        hasRecordTarget: items.some((item) => item.kind === "record"),
       });
+      return serializedKnowledgeBase(root, () =>
+        new KnowledgeBase(this.host, root).batchSetPolicy(vaultId, items, nextPolicy),
+      );
+    }
+    if (action === "batch_verify") {
+      const rawIds = input.ids;
+      if (
+        !Array.isArray(rawIds) ||
+        rawIds.length === 0 ||
+        rawIds.some((id) => typeof id !== "string" || !id.trim())
+      ) {
+        throw new Error("请先选择要人工核实的证据记录");
+      }
+      const ids = (rawIds as string[]).map((id) => id.trim());
+      return serializedKnowledgeBase(root, () =>
+        new KnowledgeBase(this.host, root).batchVerify(vaultId, ids),
+      );
     }
     if (action === "delete_batch") {
       const batchId = required(input.batchId, "批次");

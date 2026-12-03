@@ -71,6 +71,7 @@ export interface KnowledgeCatalogItem {
 export interface KnowledgeCatalogView extends VaultSummary {
   count: number;
   items: KnowledgeCatalogItem[];
+  matchedIds: string[];
   types: string[];
   issues: HealthIssue[];
   issueCount: number;
@@ -407,6 +408,7 @@ export function buildKnowledgeCatalog(input: {
     items: filtered
       .slice(offset, offset + limit)
       .map(({ searchText: _searchText, ...item }) => item),
+    matchedIds: filtered.map((item) => item.id),
     types,
     issues: input.issues.slice(issueOffset, issueOffset + limit),
     issueCount: input.issues.length,
@@ -764,4 +766,37 @@ export function createInlineDeleteController(
       }
     },
   };
+}
+
+/** Toggle membership of a single knowledge entry ID in a multi-select set. */
+export function toggleSelectedId(
+  selected: ReadonlySet<string>,
+  id: string,
+): Set<string> {
+  const next = new Set(selected);
+  if (next.has(id)) next.delete(id);
+  else next.add(id);
+  return next;
+}
+
+/** Check whether every non-empty target ID is currently included in `selected`. */
+export function areAllIdsSelected(
+  selected: ReadonlySet<string>,
+  targetIds: readonly string[],
+): boolean {
+  return targetIds.length > 0 && targetIds.every((id) => selected.has(id));
+}
+
+/** Add every page ID when any are unselected, or remove all page IDs when all are selected. */
+export function togglePageSelection(
+  selected: ReadonlySet<string>,
+  pageIds: readonly string[],
+): Set<string> {
+  const next = new Set(selected);
+  if (areAllIdsSelected(selected, pageIds)) {
+    for (const id of pageIds) next.delete(id);
+  } else {
+    for (const id of pageIds) next.add(id);
+  }
+  return next;
 }

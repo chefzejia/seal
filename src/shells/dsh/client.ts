@@ -16,6 +16,7 @@ import {
   type RequirementsViewModel,
 } from "../../workbench/requirements.js";
 import {
+  areAllIdsSelected,
   buildKbClassifyPrompt,
   createInlineDeleteController,
   entryPolicy,
@@ -28,6 +29,8 @@ import {
   kbFieldLabel,
   nextSelectedVaultId,
   shouldShowReferenceDateHint,
+  togglePageSelection,
+  toggleSelectedId,
   unverifiedBadgeTone,
 } from "../../workbench/knowledge.js";
 import {
@@ -4097,6 +4100,11 @@ currentWindow.__ModuleLoader__.load({
           const [reuseMode, setReuseMode] = React.useState("");
           const [offset, setOffset] = React.useState(0);
           const [issueOffset, setIssueOffset] = React.useState(0);
+          const [selectedIds, setSelectedIds] = React.useState<Set<string>>(
+            () => new Set(),
+          );
+          const [batchStatus, setBatchStatus] = React.useState("");
+          const [detailRefreshTick, setDetailRefreshTick] = React.useState(0);
           const [detail, setDetail] = React.useState<{
             kind: string;
             id: string;
@@ -4213,6 +4221,8 @@ currentWindow.__ModuleLoader__.load({
               setVaultId(preferred);
               setOffset(0);
               setIssueOffset(0);
+              setSelectedIds(new Set());
+              setBatchStatus("");
               setDetail(null);
               clearBatchDrawerState();
               setShowIngest(null);
@@ -4283,6 +4293,21 @@ currentWindow.__ModuleLoader__.load({
             }
           }, [catalog, openBatchId]);
 
+          React.useEffect(() => {
+            const matched = catalog?.matchedIds;
+            if (!Array.isArray(matched)) return;
+            const valid = new Set<string>(matched);
+            setSelectedIds((prev) => {
+              let changed = false;
+              const next = new Set<string>();
+              for (const id of prev) {
+                if (valid.has(id)) next.add(id);
+                else changed = true;
+              }
+              return changed ? next : prev;
+            });
+          }, [catalog?.matchedIds]);
+
           const confirmNavigateFromDetail = (operation: () => void) => {
             if (
               (detailDirtyRef.current || hasStoredEdits()) &&
@@ -4306,6 +4331,8 @@ currentWindow.__ModuleLoader__.load({
               setReuseMode("");
               setOffset(0);
               setIssueOffset(0);
+              setSelectedIds(new Set());
+              setBatchStatus("");
               setDetail(null);
               setShowIngest(null);
               setShowCreateVault(false);
@@ -4323,10 +4350,198 @@ currentWindow.__ModuleLoader__.load({
               setInclusion("");
               setReuseMode("");
               setOffset(0);
+              setSelectedIds(new Set());
+              setBatchStatus("");
               setDetail(null);
               vaultDelete.reset();
               batchDelete.reset();
             });
+
+          const runBatchPolicy = (
+            kind: "record" | "material",
+            policy: {
+              inclusion?: "always" | "on_demand";
+              reuseMode?: "verbatim" | "adapt";
+            },
+          ) => {
+            const ids = [...selectedIds];
+            if (!ids.length) return;
+            setBatchStatus("");
+            action.run(async () => {
+              const res = await api("kb", {
+                action: "batch_set_policy",
+                vaultId,
+                items: ids.map((id) => ({ kind, id })),
+                policy,
+              });
+              setSelectedIds(new Set());
+              setDetailRefreshTick((v) => v + 1);
+              resource.reload();
+              props.reload();
+              const updatedCount = Number(res?.updated ?? ids.length);
+              setBatchStatus(
+                `${t("batchUpdatedPolicyNotice")} ${updatedCount} ${t("batchItemsUnit")}`,
+              );
+            });
+          };
+
+          const runBatchVerify = () => {
+            const ids = [...selectedIds];
+            if (!ids.length) return;
+            setBatchStatus("");
+            action.run(async () => {
+              const res = await api("kb", {
+                action: "batch_verify",
+                vaultId,
+                ids,
+              });
+              setSelectedIds(new Set());
+              setDetailRefreshTick((v) => v + 1);
+              resource.reload();
+              props.reload();
+              const verifiedCount = Number(res?.verified ?? ids.length);
+              setBatchStatus(
+                `${t("batchVerifiedNotice")} ${verifiedCount} ${t("batchItemsUnit")}`,
+              );
+            });
+          };
+
+          const renderSelectionToolbar = () => {
+            if (!catalog?.items?.length) return null;
+            const pageIds = catalog.items.map((item: any) => item.id);
+            const matchedIds: string[] = Array.isArray(catalog.matchedIds)
+              ? catalog.matchedIds
+              : pageIds;
+            const allPageSelected = areAllIdsSelected(selectedIds, pageIds);
+            const allMatchedSelected = areAllIdsSelected(
+              selectedIds,
+              matchedIds,
+            );
+            return h(
+              "div",
+              { className: "seal-select-bar" },
+              h(
+                "label",
+                { className: "seal-select-toggle" },
+                h("input", {
+                  type: "checkbox",
+                  className: "seal-card-checkbox",
+                  style: { marginTop: 0 },
+                  checked: allPageSelected,
+                  onChange: () => {
+                    setBatchStatus("");
+                    setSelectedIds((prev) => togglePageSelection(prev, pageIds));
+                  },
+                }),
+                h(
+                  "span",
+                  null,
+                  allPageSelected ? t("batchUnselectPage") : t("batchSelectPage"),
+                ),
+              ),
+              matchedIds.length > pageIds.length &&
+                !allMatchedSelected &&
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "seal-section-chip",
+                    onClick: () => {
+                      setBatchStatus("");
+                      setSelectedIds(new Set(matchedIds));
+                    },
+                  },
+                  `${t("batchSelectAllMatched")} (${matchedIds.length} ${t("batchItemsUnit")})`,
+                ),
+            );
+          };
+
+          const renderBatchActionBar = (kind: "record" | "material") => {
+            if (selectedIds.size === 0) return null;
+            return h(
+              "div",
+              { className: "seal-batch-bar", role: "region" },
+              h(
+                "strong",
+                null,
+                `${t("batchSelectedPrefix")} ${selectedIds.size} ${t("batchItemsUnit")}`,
+              ),
+              h(
+                "div",
+                { className: "seal-row" },
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "seal-btn-sm seal-btn-primary",
+                    disabled: action.busy,
+                    onClick: () =>
+                      runBatchPolicy(kind, { inclusion: "always" }),
+                  },
+                  t("batchSetAlways"),
+                ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "seal-btn-sm",
+                    disabled: action.busy,
+                    onClick: () =>
+                      runBatchPolicy(kind, { inclusion: "on_demand" }),
+                  },
+                  t("batchSetOnDemand"),
+                ),
+                kind === "record" &&
+                  h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "seal-btn-sm seal-btn-primary",
+                      disabled: action.busy,
+                      onClick: () => runBatchVerify(),
+                    },
+                    t("batchVerifyBtn"),
+                  ),
+                kind === "material" &&
+                  h(
+                    React.Fragment,
+                    null,
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "seal-btn-sm seal-btn-primary",
+                        disabled: action.busy,
+                        onClick: () =>
+                          runBatchPolicy(kind, { reuseMode: "verbatim" }),
+                      },
+                      t("batchSetVerbatim"),
+                    ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "seal-btn-sm",
+                        disabled: action.busy,
+                        onClick: () =>
+                          runBatchPolicy(kind, { reuseMode: "adapt" }),
+                      },
+                      t("batchSetAdapt"),
+                    ),
+                  ),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "seal-btn-sm seal-btn-ghost",
+                    disabled: action.busy,
+                    onClick: () => setSelectedIds(new Set()),
+                  },
+                  t("batchClearSelection"),
+                ),
+              ),
+            );
+          };
 
           const startClassifySession = async (
             targetBatchId: string,
@@ -5443,11 +5658,14 @@ currentWindow.__ModuleLoader__.load({
                               ),
                             ),
                           ),
+                        batchStatus &&
+                          h("p", { className: "seal-notice" }, batchStatus),
                         !catalog.items.length
                           ? h("p", { className: "seal-muted" }, t("empty"))
                           : h(
                               "div",
                               { className: "seal-stack-sm" },
+                              renderSelectionToolbar(),
                               ...catalog.items.map((item: any) => {
                                 const hasThumb =
                                   (item.imageCount ?? 0) > 0 &&
@@ -5458,19 +5676,39 @@ currentWindow.__ModuleLoader__.load({
                                 const isSelected =
                                   detail?.kind === item.kind &&
                                   detail?.id === item.id;
+                                const isChecked = selectedIds.has(item.id);
                                 return h(
                                   "article",
                                   {
                                     key: item.id,
-                                    className: isSelected
-                                      ? "seal-evidence-card seal-clickable-card seal-row-selected"
-                                      : "seal-evidence-card seal-clickable-card",
+                                    className: [
+                                      "seal-evidence-card",
+                                      "seal-clickable-card",
+                                      isChecked ? "seal-card-checked" : "",
+                                      isSelected ? "seal-row-selected" : "",
+                                    ]
+                                      .filter(Boolean)
+                                      .join(" "),
                                     "aria-current": isSelected
                                       ? "true"
                                       : undefined,
                                     onClick: () =>
                                       openDetail(item.kind, item.id),
                                   },
+                                  h("input", {
+                                    type: "checkbox",
+                                    className: "seal-card-checkbox",
+                                    checked: isChecked,
+                                    "aria-label": `${t("selectItemAria")} ${item.title}`,
+                                    onClick: (event: any) =>
+                                      event.stopPropagation(),
+                                    onChange: () => {
+                                      setBatchStatus("");
+                                      setSelectedIds((prev) =>
+                                        toggleSelectedId(prev, item.id),
+                                      );
+                                    },
+                                  }),
                                   hasThumb
                                     ? h("img", {
                                         src: thumbSrc,
@@ -5565,6 +5803,7 @@ currentWindow.__ModuleLoader__.load({
                                   ),
                                 );
                               }),
+                              renderBatchActionBar("record"),
                             ),
                         (offset > 0 || catalog.nextOffset !== null) &&
                           h(
@@ -5668,22 +5907,31 @@ currentWindow.__ModuleLoader__.load({
                               t("onlyVerbatim"),
                             ),
                           ),
+                          batchStatus &&
+                            h("p", { className: "seal-notice" }, batchStatus),
                           !catalog.items.length
                             ? h("p", { className: "seal-muted" }, t("empty"))
                             : h(
                                 "div",
                                 { className: "seal-stack-sm" },
+                                renderSelectionToolbar(),
                                 ...catalog.items.map((item: any) => {
                                   const isSelected =
                                     detail?.kind === item.kind &&
                                     detail?.id === item.id;
+                                  const isChecked = selectedIds.has(item.id);
                                   return h(
                                     "article",
                                     {
                                       key: item.id,
-                                      className: isSelected
-                                        ? "seal-card-compact seal-clickable-card seal-row-selected"
-                                        : "seal-card-compact seal-clickable-card",
+                                      className: [
+                                        "seal-card-compact",
+                                        "seal-clickable-card",
+                                        isChecked ? "seal-card-checked" : "",
+                                        isSelected ? "seal-row-selected" : "",
+                                      ]
+                                        .filter(Boolean)
+                                        .join(" "),
                                       "aria-current": isSelected
                                         ? "true"
                                         : undefined,
@@ -5692,69 +5940,92 @@ currentWindow.__ModuleLoader__.load({
                                     },
                                     h(
                                       "div",
-                                      { className: "seal-row seal-between" },
+                                      { className: "seal-material-card-row" },
+                                      h("input", {
+                                        type: "checkbox",
+                                        className: "seal-card-checkbox",
+                                        checked: isChecked,
+                                        "aria-label": `${t("selectItemAria")} ${item.title}`,
+                                        onClick: (event: any) =>
+                                          event.stopPropagation(),
+                                        onChange: () => {
+                                          setBatchStatus("");
+                                          setSelectedIds((prev) =>
+                                            toggleSelectedId(prev, item.id),
+                                          );
+                                        },
+                                      }),
                                       h(
                                         "div",
-                                        { className: "seal-stack-sm" },
-                                        h("h3", null, item.title),
+                                        {
+                                          className:
+                                            "seal-material-card-main seal-row seal-between",
+                                        },
                                         h(
                                           "div",
-                                          { className: "seal-row" },
+                                          { className: "seal-stack-sm" },
+                                          h("h3", null, item.title),
                                           h(
-                                            "span",
-                                            { className: "seal-badge" },
-                                            t("material"),
+                                            "div",
+                                            { className: "seal-row" },
+                                            h(
+                                              "span",
+                                              { className: "seal-badge" },
+                                              t("material"),
+                                            ),
+                                            h(
+                                              "span",
+                                              { className: "seal-badge" },
+                                              t("verificationNotRequired"),
+                                            ),
+                                            (item.imageCount ?? 0) > 0 &&
+                                              h(
+                                                "span",
+                                                {
+                                                  className:
+                                                    "seal-badge seal-badge-info",
+                                                },
+                                                `${item.imageCount} ${t("imagesCount")}`,
+                                              ),
+                                            item.policy?.inclusion === "always" &&
+                                              h(
+                                                "span",
+                                                {
+                                                  className:
+                                                    "seal-badge seal-badge-warn",
+                                                },
+                                                t("badgeAlways"),
+                                              ),
+                                            item.policy?.reuseMode ===
+                                              "verbatim" &&
+                                              h(
+                                                "span",
+                                                {
+                                                  className:
+                                                    "seal-badge seal-badge-info",
+                                                },
+                                                t("badgeVerbatim"),
+                                              ),
                                           ),
-                                          h(
-                                            "span",
-                                            { className: "seal-badge" },
-                                            t("verificationNotRequired"),
-                                          ),
-                                          (item.imageCount ?? 0) > 0 &&
-                                            h(
-                                              "span",
-                                              {
-                                                className:
-                                                  "seal-badge seal-badge-info",
-                                              },
-                                              `${item.imageCount} ${t("imagesCount")}`,
-                                            ),
-                                          item.policy?.inclusion === "always" &&
-                                            h(
-                                              "span",
-                                              {
-                                                className:
-                                                  "seal-badge seal-badge-warn",
-                                              },
-                                              t("badgeAlways"),
-                                            ),
-                                          item.policy?.reuseMode === "verbatim" &&
-                                            h(
-                                              "span",
-                                              {
-                                                className:
-                                                  "seal-badge seal-badge-info",
-                                              },
-                                              t("badgeVerbatim"),
-                                            ),
                                         ),
-                                      ),
-                                      h(
-                                        "button",
-                                        {
-                                          type: "button",
-                                          className: "seal-btn-sm",
-                                          "aria-pressed": isSelected,
-                                          onClick: (event: any) => {
-                                            event.stopPropagation();
-                                            openDetail(item.kind, item.id);
+                                        h(
+                                          "button",
+                                          {
+                                            type: "button",
+                                            className: "seal-btn-sm",
+                                            "aria-pressed": isSelected,
+                                            onClick: (event: any) => {
+                                              event.stopPropagation();
+                                              openDetail(item.kind, item.id);
+                                            },
                                           },
-                                        },
-                                        t("details"),
+                                          t("details"),
+                                        ),
                                       ),
                                     ),
                                   );
                                 }),
+                                renderBatchActionBar("material"),
                               ),
                           (offset > 0 || catalog.nextOffset !== null) &&
                             h(
@@ -5971,7 +6242,7 @@ currentWindow.__ModuleLoader__.load({
                         vaultId,
                         ...detail,
                         inDrawer: true,
-                        refreshTick: props.refreshTick,
+                        refreshTick: props.refreshTick + detailRefreshTick,
                         onDirtyChange: (nextDirty: boolean) => {
                           detailDirtyRef.current = nextDirty;
                         },

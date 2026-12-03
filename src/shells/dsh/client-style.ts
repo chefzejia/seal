@@ -1358,6 +1358,62 @@ export const clientStyle = `
   color: var(--dsw-alias-label-tertiary);
   flex: 0 0 auto;
 }
+.seal-card-checkbox {
+  width: 16px;
+  height: 16px;
+  margin: 3px 0 0 0;
+  flex: 0 0 auto;
+  cursor: pointer;
+}
+.seal-card-checked {
+  border-color: color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3));
+  background: color-mix(in srgb, var(--dsw-alias-state-business-primary) 5%, var(--seal-surface));
+}
+.seal-select-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+  padding: 6px 10px;
+  border-radius: 9px;
+  background: var(--seal-surface);
+  border: 1px solid var(--seal-border-soft);
+}
+.seal-ui label.seal-select-toggle {
+  display: inline-flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+  font-size: 12.5px;
+  color: var(--dsw-alias-label-secondary);
+}
+.seal-batch-bar {
+  position: sticky;
+  bottom: 8px;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  flex-wrap: wrap;
+  padding: 10px 14px;
+  border-radius: 10px;
+  background: var(--dsw-alias-bg-base);
+  border: 1.5px solid color-mix(in srgb, var(--dsw-alias-state-business-primary) 42%, var(--dsw-alias-border-l3));
+  box-shadow: 0 6px 20px color-mix(in srgb, var(--dsw-alias-label-primary) 12%, transparent);
+}
+.seal-material-card-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+}
+.seal-material-card-main {
+  flex: 1 1 0;
+  min-width: 0;
+}
 @media (max-width: 1120px) {
   .seal-outline-grid {
     grid-template-columns: minmax(0, 1fr);

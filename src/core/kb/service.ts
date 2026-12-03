@@ -11,6 +11,9 @@ import {
   type IngestSkippedItem,
 } from './ingest.js';
 import type {
+  BatchSetPolicyItem,
+  BatchSetPolicyResult,
+  BatchVerifyResult,
   CandidateListItem,
   DeleteBatchResult,
   HealthIssue,
@@ -739,20 +742,18 @@ export class KnowledgeBase {
     return dismissalBatch.ids.length ? { ...entry, dismissedCandidateIds: dismissalBatch.ids } : entry;
   }
 
-  async setPolicy(
-    vaultId: string,
-    kind: 'record' | 'material',
-    id: string,
+  private validatePolicyPatch(
     policy: { inclusion?: KbInclusionPolicy; reuseMode?: KbReuseMode; applyWhen?: string },
-  ): Promise<KbEntry> {
-    if (kind !== 'record' && kind !== 'material') {
-      throw new Error('只能为证据记录或写作素材设置引用策略');
-    }
-    const entryId = safeId(id);
+    options: { requireAtLeastOne?: boolean } = {},
+  ): { inclusion?: KbInclusionPolicy; reuseMode?: KbReuseMode; applyWhen?: string } {
     if (!policy || typeof policy !== 'object' || Array.isArray(policy)) {
       throw new Error('引用策略参数无效');
     }
-    for (const key of Object.keys(policy)) {
+    const keys = Object.keys(policy);
+    if (options.requireAtLeastOne && keys.length === 0) {
+      throw new Error('批量设置引用策略至少需要指定一项策略字段');
+    }
+    for (const key of keys) {
       if (!policyFields.has(key)) throw new Error(`不支持的策略字段：${key}`);
     }
     if (policy.inclusion !== undefined && policy.inclusion !== 'always' && policy.inclusion !== 'on_demand') {
@@ -765,8 +766,14 @@ export class KnowledgeBase {
       if (typeof policy.applyWhen !== 'string') throw new Error('applyWhen 必须是字符串');
       if (policy.applyWhen.trim().length > 200) throw new Error('applyWhen 长度不能超过 200 字');
     }
-    const current = await this.readRaw(vaultId, kind, entryId);
-    const next: KbFields = { ...current.fields };
+    return policy;
+  }
+
+  private applyPolicyPatch(
+    fields: KbFields,
+    policy: { inclusion?: KbInclusionPolicy; reuseMode?: KbReuseMode; applyWhen?: string },
+  ): KbFields {
+    const next: KbFields = { ...fields };
     if (policy.inclusion === 'always') next.inclusion = 'always';
     else if (policy.inclusion === 'on_demand') delete next.inclusion;
     if (policy.reuseMode === 'verbatim') next.reuseMode = 'verbatim';
@@ -776,6 +783,22 @@ export class KnowledgeBase {
       if (trimmed) next.applyWhen = trimmed;
       else delete next.applyWhen;
     }
+    return next;
+  }
+
+  async setPolicy(
+    vaultId: string,
+    kind: 'record' | 'material',
+    id: string,
+    policy: { inclusion?: KbInclusionPolicy; reuseMode?: KbReuseMode; applyWhen?: string },
+  ): Promise<KbEntry> {
+    if (kind !== 'record' && kind !== 'material') {
+      throw new Error('只能为证据记录或写作素材设置引用策略');
+    }
+    const entryId = safeId(id);
+    this.validatePolicyPatch(policy);
+    const current = await this.readRaw(vaultId, kind, entryId);
+    const next = this.applyPolicyPatch(current.fields, policy);
     const path = entryPath(this.host, this.vaultRoot(vaultId), kind, entryId);
     await this.appendLog(
       vaultId,
@@ -786,6 +809,56 @@ export class KnowledgeBase {
       [{ path, data: encoder.encode(serializeEntry(next, current.body)) }],
     );
     return this.effectiveEntry(vaultId, kind, entryId, { fields: next, body: current.body });
+  }
+
+  async batchSetPolicy(
+    vaultId: string,
+    items: readonly BatchSetPolicyItem[],
+    policy: { inclusion?: KbInclusionPolicy; reuseMode?: KbReuseMode; applyWhen?: string },
+  ): Promise<BatchSetPolicyResult> {
+    if (!this.host.writeFiles) {
+      throw new Error('批量设置引用策略需要宿主提供原子多文件写入能力（HostPort.writeFiles）');
+    }
+    await this.metadata(vaultId);
+    if (!Array.isArray(items) || items.length === 0 || items.length > 500) {
+      throw new Error('批量设置引用策略需要 1 到 500 个有效条目');
+    }
+    this.validatePolicyPatch(policy, { requireAtLeastOne: true });
+    const deduped = new Map<string, BatchSetPolicyItem>();
+    for (const item of items) {
+      if (!item || typeof item !== 'object' || (item.kind !== 'record' && item.kind !== 'material') || typeof item.id !== 'string' || !item.id) {
+        throw new Error('批量策略条目必须包含有效的 kind（record/material）与 id');
+      }
+      const entryId = safeId(item.id);
+      deduped.set(`${item.kind}:${entryId}`, { kind: item.kind, id: entryId });
+    }
+    const uniqueItems = [...deduped.values()];
+    if (policy.reuseMode === 'verbatim' && uniqueItems.some(item => item.kind === 'record')) {
+      throw new Error('证据记录不支持设为原文照搬');
+    }
+    const root = this.vaultRoot(vaultId);
+    const loaded: Array<{ path: string; raw: { fields: KbFields; body: string } }> = [];
+    for (const item of uniqueItems) {
+      const path = entryPath(this.host, root, item.kind, item.id);
+      const stat = await this.host.stat(path);
+      if (!stat.exists || stat.isDirectory) {
+        throw new Error(`资料记录不存在：${item.id}`);
+      }
+      loaded.push({ path, raw: parseEntry(await this.host.readText(path)) });
+    }
+    const writes: FileWrite[] = loaded.map(({ path, raw }) => {
+      const next = this.applyPolicyPatch(raw.fields, policy);
+      return { path, data: encoder.encode(serializeEntry(next, raw.body)) };
+    });
+    await this.appendLog(
+      vaultId,
+      'human',
+      'batch:policy',
+      'batch_set_policy',
+      json({ count: writes.length, policy }),
+      writes,
+    );
+    return { updated: writes.length };
   }
 
   async deleteEntry(
@@ -927,6 +1000,21 @@ export class KnowledgeBase {
     };
   }
 
+  private async signRecordEntry(
+    vaultId: string,
+    entryId: string,
+    raw: { fields: KbFields; body: string },
+    key: Uint8Array,
+    verifiedAt: string,
+  ): Promise<KbFields> {
+    const next: KbFields = { ...raw.fields };
+    const fingerprint = payloadFingerprint(vaultId, 'record', entryId, next, raw.body);
+    next.verified = true;
+    next.verifiedAt = verifiedAt;
+    next.__sealVerification = `${fingerprint}:${await sign(key, fingerprint)}`;
+    return next;
+  }
+
   async verify(vaultId: string, kind: KbKind, id: string, fields: readonly string[] = []): Promise<KbEntry> {
     await this.metadata(vaultId);
     if (kind === 'material') throw new Error('写作素材没有核实状态');
@@ -935,13 +1023,11 @@ export class KnowledgeBase {
     const current = parseEntry(await this.host.readText(path));
     const key = await this.host.authorizationKey?.(true);
     if (!key) throw new Error('宿主不支持核实密钥');
-    const next: KbFields = { ...current.fields };
+    let next: KbFields;
     if (kind === 'record') {
-      const fingerprint = payloadFingerprint(vaultId, kind, entryId, next, current.body);
-      next.verified = true;
-      next.verifiedAt = new Date().toISOString();
-      next.__sealVerification = `${fingerprint}:${await sign(key, fingerprint)}`;
+      next = await this.signRecordEntry(vaultId, entryId, current, key, new Date().toISOString());
     } else {
+      next = { ...current.fields };
       const selected = [...new Set(fields)];
       if (!selected.length) throw new Error('至少选择一个主体字段核实');
       const signatures = verificationSignatures(next.__sealVerification);
@@ -957,6 +1043,47 @@ export class KnowledgeBase {
     }
     await this.appendLog(vaultId, 'human', `${kind}:${entryId}`, 'verify', '人工核实状态已更新', [{ path, data: encoder.encode(serializeEntry(next, current.body)) }]);
     return this.effectiveEntry(vaultId, kind, entryId, { fields: next, body: current.body });
+  }
+
+  async batchVerify(vaultId: string, ids: readonly string[]): Promise<BatchVerifyResult> {
+    if (!this.host.writeFiles) {
+      throw new Error('批量核实需要宿主提供原子多文件写入能力（HostPort.writeFiles）');
+    }
+    await this.metadata(vaultId);
+    if (!Array.isArray(ids) || ids.length === 0 || ids.length > 500) {
+      throw new Error('批量核实需要 1 到 500 个有效证据记录编号');
+    }
+    const key = await this.host.authorizationKey?.(true);
+    if (!key) throw new Error('宿主不支持核实密钥');
+    const uniqueIds = [...new Set(ids.map((id) => {
+      if (typeof id !== 'string' || !id) throw new Error('证据记录编号无效');
+      return safeId(id);
+    }))];
+    const root = this.vaultRoot(vaultId);
+    const loaded: Array<{ id: string; path: string; raw: { fields: KbFields; body: string } }> = [];
+    for (const entryId of uniqueIds) {
+      const path = entryPath(this.host, root, 'record', entryId);
+      const stat = await this.host.stat(path);
+      if (!stat.exists || stat.isDirectory) {
+        throw new Error(`证据记录不存在：${entryId}`);
+      }
+      loaded.push({ id: entryId, path, raw: parseEntry(await this.host.readText(path)) });
+    }
+    const verifiedAt = new Date().toISOString();
+    const writes: FileWrite[] = [];
+    for (const item of loaded) {
+      const next = await this.signRecordEntry(vaultId, item.id, item.raw, key, verifiedAt);
+      writes.push({ path: item.path, data: encoder.encode(serializeEntry(next, item.raw.body)) });
+    }
+    await this.appendLog(
+      vaultId,
+      'human',
+      'batch:verify',
+      'batch_verify',
+      json({ count: writes.length }),
+      writes,
+    );
+    return { verified: writes.length };
   }
 
   private async attachFile(vaultId: string, input: SaveInput, actor: 'agent' | 'human' = 'agent'): Promise<KbEntry> {
