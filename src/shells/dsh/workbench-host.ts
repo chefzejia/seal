@@ -937,12 +937,9 @@ export class WorkbenchHost {
         }
         const volume = volumeByDraft.get(draft);
         if (!volume) throw new Error("分册不存在");
-        const xml = decode(
-          (await validatePackageStructure(volume.draft)).get(
-            "word/document.xml",
-          )!,
-        );
-        const cache: DraftReviewCache = {};
+        const parts = await validatePackageStructure(volume.draft);
+        const xml = decode(parts.get("word/document.xml")!);
+        const cache: DraftReviewCache = { parts };
         xmlByDraft.set(draft, xml);
         reviewCacheByDraft.set(draft, cache);
         return { xml, cache };

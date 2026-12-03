@@ -4,11 +4,11 @@ import { buildRowCopies, fillEmptyCellParagraph, reserveCopiedIdentities, type R
 import { isEmptyViewCell, viewBlankHints } from './document-view.js';
 import { markdownBlocks } from './markdown.js';
 import { xmlAttributes } from './outline.js';
-import { assertXmlCharacters, elementChildren, escapeXml, extractFirstParagraphPr, extractFirstRunPr, injectHighlightYellow, isMergedContinuation, parseDocumentBody, parseRowCells, parseTableRows, sanitizeInsertedBodyParagraphPr, setRunHighlight, xmlElements, type TopLevelBlock } from './xml.js';
+import { assertXmlCharacters, elementChildren, escapeXml, extractFirstParagraphPr, extractFirstRunPr, injectHighlightYellow, injectPageBreakBefore, isMergedContinuation, parseDocumentBody, parseRowCells, parseTableRows, sanitizeInsertedBodyParagraphPr, setRunHighlight, xmlElements, type TopLevelBlock } from './xml.js';
 import { rangeRelation, sealCopyRanges, sealRanges, type SealRange } from './seal-ranges.js';
 import { captionedCellImage, imageParagraph, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
 import { layoutBox } from './layout.js';
-import { applyInsertToc, findAdjacentTocField, validateInsertTocEdit, type InsertTocEdit, type TocHeading } from './toc.js';
+import { applyInsertToc, findAdjacentTocField, validateInsertTocEdit, type InsertTocEdit, type TocHeading, type TocMaxLevel } from './toc.js';
 
 export interface TextLocator { at: string; find?: string; blank?: number; }
 export interface TextTarget { find: string; start: number; end: number; }
@@ -144,9 +144,10 @@ export type TextBatchEdit = (
   | { op: 'set_cell'; at: string; value: string; yellow?: boolean; nativeHighlight?: string | null }
   | { op: 'check'; at: string; option: string; checked: boolean; yellow?: boolean }
   | ({ op: 'mark_pending'; span?: { start: number; end: number } } & TextLocator)
+  | { op: 'mark_pending_media'; at: string }
   | { op: 'mark_fact'; at: string; span: { start: number; end: number }; seal: { name: string; id: number } }
   | { op: 'insert_rows'; at: string; mode: 'after' | 'replace'; rows: string[][]; yellow?: boolean; cellHighlights?: ReadonlyArray<string | null | undefined> }
-  | { op: 'insert'; at: string; position: 'before' | 'after'; markdown: string; yellow?: boolean; compiledXml?: string; imageSeals?: Array<{ name: string; id: number } | undefined> }
+  | { op: 'insert'; at: string; position: 'before' | 'after'; markdown: string; pageBreakBefore?: boolean; yellow?: boolean; compiledXml?: string; imageSeals?: Array<{ name: string; id: number } | undefined> }
   | { op: 'insert_prepared_image'; at: string; drawing: string; imageLabel?: string; captioned?: boolean; pending?: boolean; widthTwips: number; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } }
   | { op: 'delete'; at: string; allowDeleteSectionBreak?: boolean }
   | InsertTocEdit) & { seal?: { name: string; id: number } };
@@ -362,7 +363,7 @@ export function applyTextBatchWithMeta(
 ): TextBatchResult {
   const ranges = sealRanges(documentXml), removed = new Set<string>();
   const nonTocPlanned: Planned[] = [];
-  const tocEdits: Array<{ index: number; edit: { op: 'insert_toc'; at: string; position: 'before' | 'after'; maxLevel: 1 | 2 | 3 } }> = [];
+  const tocEdits: Array<{ index: number; edit: { op: 'insert_toc'; at: string; position: 'before' | 'after'; maxLevel?: TocMaxLevel } }> = [];
   const deletedAddresses = new Set<string>();
   const imageReplaceTargets = new Map<number, ResolvedImageReplaceTarget>();
 
@@ -394,6 +395,9 @@ export function applyTextBatchWithMeta(
       }
       if (requested.op === 'insert') {
         if (!['paragraph', 'table'].includes(element.kind) || !['before', 'after'].includes(requested.position)) throw new Error('插入位置无效');
+        if (requested.pageBreakBefore !== undefined && typeof requested.pageBreakBefore !== 'boolean') {
+          throw new Error('pageBreakBefore 必须为布尔值');
+        }
         assertXmlCharacters(requested.markdown);
         nonTocPlanned.push({ ...element, index, edit: requested, textStart: 0, textEnd: 0 });
         continue;
@@ -425,6 +429,13 @@ export function applyTextBatchWithMeta(
         const { start: position, find } = resolveCheckTarget(documentXml, requested.at, requested.option);
         const checkEdit = { op: 'replace' as const, at: requested.at, find, value: requested.checked ? '☑' : '□', yellow: requested.yellow, seal: requested.seal };
         nonTocPlanned.push({ ...element, index, edit: checkEdit, textStart: position, textEnd: position + 1 });
+        continue;
+      }
+      if (requested.op === 'mark_pending_media') {
+        if (element.kind !== 'paragraph') throw new Error(`待定图片位置必须是段落：${requested.at}`);
+        if (!/<w:(?:drawing|pict|object)\b/.test(element.xml)) throw new Error(`段落内不包含可待定的图片对象：${requested.at}`);
+        if (!requested.seal) throw new Error('待定图片范围缺少 Seal 书签');
+        nonTocPlanned.push({ ...element, index, edit: requested, textStart: 0, textEnd: 0 });
         continue;
       }
       edit = requested;
@@ -460,7 +471,7 @@ export function applyTextBatchWithMeta(
         options.stylesXml ?? '',
         toc.edit.at,
         toc.edit.position,
-        toc.edit.maxLevel,
+        toc.edit.maxLevel ?? 6,
       );
       if (oldField) {
         const bodyBlocks = parseDocumentBody(documentXml).blocks;
@@ -541,7 +552,7 @@ export function applyTextBatchWithMeta(
   const insertedBlocksByIndex = new Map<number, TopLevelBlock[]>();
   const replacements = [...groups.values()].map(group => {
     const first = group[0];
-    if (group.length > 1 && group.some(item => item.edit.op === 'set_cell' || item.edit.op === 'delete' || item.edit.op === 'insert_rows' || item.edit.op === 'insert' || item.edit.op === 'insert_prepared_image')) throw operationError(first.index, new Error('同一编辑区域不能重复设置、复制、插入或删除'));
+    if (group.length > 1 && group.some(item => item.edit.op === 'set_cell' || item.edit.op === 'delete' || item.edit.op === 'insert_rows' || item.edit.op === 'insert' || item.edit.op === 'insert_prepared_image' || item.edit.op === 'mark_pending_media')) throw operationError(first.index, new Error('同一编辑区域不能重复设置、复制、插入或删除'));
     const ordered = [...group].sort((a, b) => b.textStart - a.textStart);
     for (let i = 1; i < ordered.length; i++) {
       if (ordered[i].textEnd > ordered[i - 1].textStart) throw operationError(ordered[i].index, new Error('同一批次中的文本范围重叠'));
@@ -589,11 +600,12 @@ export function applyTextBatchWithMeta(
           }
         } else if (item.edit.op === 'insert') {
           const point = item.edit.position === 'before' ? item.start : item.end;
-          const content = item.edit.compiledXml ?? markdownBlocks(item.edit.markdown, { paragraphProperties: sanitizeInsertedBodyParagraphPr(extractFirstParagraphPr(item.xml)), headingStyles: options.headingStyles, yellow: item.edit.yellow, widthTwips: layoutBox(documentXml, point).width / 635 }).xml;
+          let content = item.edit.compiledXml ?? markdownBlocks(item.edit.markdown, { paragraphProperties: sanitizeInsertedBodyParagraphPr(extractFirstParagraphPr(item.xml)), headingStyles: options.headingStyles, yellow: item.edit.yellow, widthTwips: layoutBox(documentXml, point).width / 635 }).xml;
+          if (!item.edit.compiledXml && item.edit.pageBreakBefore) content = injectPageBreakBefore(content);
           insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${content}</w:body></w:document>`).blocks);
           xml = item.edit.position === 'before' ? content + xml : xml + content;
         } else if (item.edit.op === 'insert_rows') {
-          const copies = buildRowCopies(documentXml, item.edit.at, item.edit.rows, !!item.edit.yellow, identities, item.edit.cellHighlights);
+          const copies = buildRowCopies(documentXml, item.edit.at, item.edit.rows, !!item.edit.yellow, identities, item.edit.cellHighlights, item.edit.mode, options.stylesXml);
           xml = item.edit.mode === 'after' ? xml + copies : copies;
         } else if (item.edit.op === 'replace') {
           xml = replaceVisibleRange(xml, item.textStart, item.textEnd, item.edit.value, item.edit.yellow, '', new Set(ranges.map(range => range.bookmarkId)));
@@ -601,6 +613,15 @@ export function applyTextBatchWithMeta(
         } else if (item.edit.op === 'mark_pending') {
           xml = highlightRange(xml, item.textStart, item.textEnd);
           if (item.edit.seal) xml = wrapVisibleRange(xml, item.textStart, item.textEnd, item.edit.seal.name, item.edit.seal.id);
+        } else if (item.edit.op === 'mark_pending_media') {
+          const pElements = xmlElements(xml);
+          const pIdx = pElements.findIndex(el => el.name === 'w:p' && el.parent === null);
+          if (pIdx < 0) throw new Error('待定图片段落无效');
+          const pEl = pElements[pIdx];
+          const pPrEl = pElements.find(el => el.parent === pIdx && el.name === 'w:pPr');
+          const contentStart = pPrEl ? pPrEl.end : pEl.openEnd;
+          const seal = item.edit.seal!;
+          xml = `${xml.slice(0, contentStart)}<w:bookmarkStart w:id="${seal.id}" w:name="${escapeXml(seal.name)}"/>${xml.slice(contentStart, pEl.closeStart)}<w:bookmarkEnd w:id="${seal.id}"/>${xml.slice(pEl.closeStart)}`;
         } else if (item.edit.op === 'mark_fact') {
           xml = wrapVisibleRange(xml, item.textStart, item.textEnd, item.edit.seal.name, item.edit.seal.id);
         } else {
@@ -805,7 +826,7 @@ export function applyTextBatchWithMeta(
           options.stylesXml ?? '',
           currentAt,
           tocItem.edit.position,
-          tocItem.edit.maxLevel,
+          tocItem.edit.maxLevel ?? 6,
         );
         if (activeField) {
           const activeBlocks = parseDocumentBody(output).blocks;

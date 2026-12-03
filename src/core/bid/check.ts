@@ -18,10 +18,11 @@ import { editableText, visibleOffsetBefore } from "../docx/visible-surgery.js";
 import { sha256Hex } from "../docx/zip.js";
 import { invalidDates } from "./dates.js";
 import { isCurrentAuthorization } from "./authorization.js";
-import { pendingFingerprint } from "./pending-fingerprint.js";
+import { pendingFingerprint, pendingRangeFingerprintValue } from "./pending-fingerprint.js";
 import {
   changeFingerprint,
   coverageFingerprint,
+  pendingMediaMarkerNames,
   type AcceptedChange,
   type CoverageMark,
   type ReviewContext,
@@ -279,10 +280,14 @@ export async function checkDraft(
         kind: "confirm",
         project: root,
         item: item.id,
-        fingerprint: pendingFingerprint(item, range.text, {
-          vaultId: project.vaultId,
-          deadline: project.deadline,
-        }),
+        fingerprint: pendingFingerprint(
+          item,
+          pendingRangeFingerprintValue(xml, range, parts),
+          {
+            vaultId: project.vaultId,
+            deadline: project.deadline,
+          },
+        ),
       }));
     if (current) {
       confirmed.add(item.id);
@@ -311,9 +316,17 @@ export async function checkDraft(
       };
       locate(bodyNodes);
     }
+    const pendingFill = ledger.fills.find((fill) => fill.id === item.id);
+    const pendingValue = range
+      ? range.text.trim()
+        ? range.text
+        : pendingFill?.sources?.length
+          ? `图片证据（${(pendingFill.sources ?? []).map((source) => source.reference).join("、")}）`
+          : "待核对图片"
+      : undefined;
     open.push({
       ...item,
-      ...(range ? { value: range.text } : {}),
+      ...(pendingValue !== undefined ? { value: pendingValue } : {}),
       ...(address === undefined ? {} : { address, offset }),
     });
   }
@@ -363,15 +376,24 @@ export async function checkDraft(
     const range = ranges.find((candidate) => candidate.name === marker);
     const state = factStates.get(fill.id);
     const reviewed = fill.sealKind === "pending" && confirmed.has(fill.id);
+    const hasMediaSource = (fill.sources ?? []).some((source) => source.media);
+    const missingMediaObject =
+      hasMediaSource &&
+      !!range &&
+      !/<w:(?:drawing|pict|object)\b/.test(
+        xml.slice(range.startXml, range.endXml),
+      );
     const reasons = [
       ...(!reviewed && !(state?.verified ?? fill.verified)
         ? ["事实来源未核实"]
         : []),
       ...(!range
         ? ["事实引用范围缺失"]
-        : range.text !== fill.resolvedValue
-          ? ["事实引用内容已变化"]
-          : []),
+        : missingMediaObject
+          ? ["图片证据对象缺失"]
+          : range.text !== fill.resolvedValue
+            ? ["事实引用内容已变化"]
+            : []),
       ...(state?.issues ?? []),
       ...(!reviewed ? (state?.reviewableIssues ?? []) : []),
     ];
@@ -531,6 +553,7 @@ export async function checkDraft(
       C10: auditSealPending(
         xml,
         open.map((item) => `_Seal_P_${item.id}`),
+        pendingMediaMarkerNames(ledger),
       ),
       C11: readableParagraphs(parts).flatMap((block) =>
         invalidDates(block.text).map((date) => ({

@@ -188,8 +188,9 @@ test('slice1: unverified KB image and local pending image in multi-paragraph cel
     const cellEls = xmlElements(cellXml);
     const tcRoot = cellEls.findIndex(el => el.parent === null && el.name === 'w:tc');
     const directBlocks = cellEls.filter(el => el.parent === tcRoot && ['w:p', 'w:tbl'].includes(el.name));
-    assert.equal(directBlocks.at(-1)?.name, 'w:p', `${addr} must end with w:p after captionedCellImage`);
-    assert.match(cellXml, /<w:tbl\b/);
+    assert.equal(directBlocks.at(-1)?.name, 'w:p', `${addr} must end with w:p after clean pending image`);
+    assert.match(cellXml, /<w:drawing\b/);
+    assert.doesNotMatch(cellXml, /（图片待核对/);
     assert.match(cellXml, /<w:jc w:val="center"\/>/);
   }
   assert.match(editableText(resolveAddress(xml, 't:0/r:0/c:1').xml), /说明文字保持不变/);
@@ -197,7 +198,7 @@ test('slice1: unverified KB image and local pending image in multi-paragraph cel
   const ranges = sealRanges(xml);
   assert.equal(ranges.length, 2);
   assert.ok(ranges.every(range => !range.text.includes('说明文字保持不变')));
-  assert.ok(ranges.every(range => range.text.includes('图片待核对')));
+  assert.ok(ranges.every(range => range.text === '' && /<w:drawing\b/.test(xml.slice(range.startXml, range.endXml))));
 
   const report = await runProject(host, ['check', '--project', projectRoot, '--draft', 'main']) as { counts: Record<string, number> };
   assert.equal(report.counts.C10, 0);

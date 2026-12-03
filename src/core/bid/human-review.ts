@@ -4,7 +4,7 @@ import { auditSealPending } from '../docx/pending-audit.js';
 import { sha256Hex } from '../docx/zip.js';
 import { signAuthorization } from './authorization.js';
 import { currentHints, dismissalFingerprint, dismissalId, sameHint, type DismissalRecord } from './dismissals.js';
-import { pendingFingerprint } from './pending-fingerprint.js';
+import { pendingFingerprint, pendingRangeFingerprintValue, rangeContainsMediaObjects } from './pending-fingerprint.js';
 import type { BidLedger } from './project.js';
 export {
   confirmOutline,
@@ -20,6 +20,7 @@ export interface DraftReviewCache {
   hints?: Map<string, ReturnType<typeof currentHints>[number]>;
   ranges?: Map<string, SealRange>;
   pendingAuditFailed?: Set<string>;
+  parts?: ReadonlyMap<string, Uint8Array>;
 }
 
 export function changeFingerprint(draft: string, change: Difference, context: ReviewContext): string {
@@ -48,10 +49,24 @@ export async function reviewHint(ledger: BidLedger, draft: string, id: string, d
   if (!existing) ledger.dismissals.push(record);
 }
 
-export async function confirmPending(ledger: BidLedger, draft: string, id: string, documentXml: string, context: ReviewContext, secret: Uint8Array, cache?: DraftReviewCache): Promise<void> {
+export function pendingMediaMarkerNames(ledger: Pick<BidLedger, 'pending' | 'fills'>): Set<string> {
+  const mediaFillIds = new Set(
+    ledger.fills
+      .filter(fill => fill.status !== 'removed' && (fill.sources ?? []).some(source => source.media))
+      .map(fill => fill.id),
+  );
+  return new Set(
+    ledger.pending
+      .filter(item => item.status !== 'removed' && (item.media === true || mediaFillIds.has(item.id)))
+      .map(item => `_Seal_P_${item.id}`),
+  );
+}
+
+export async function confirmPending(ledger: BidLedger, draft: string, id: string, documentXml: string, context: ReviewContext, secret: Uint8Array, cache?: DraftReviewCache, parts?: ReadonlyMap<string, Uint8Array>): Promise<void> {
   const found = ledger.pending.filter(item => item.draft === draft && item.id === id && item.status !== 'removed');
   if (found.length !== 1) throw new Error('待定项不存在或不唯一');
   const item = found[0], name = `_Seal_P_${id}`;
+  const mediaIds = pendingMediaMarkerNames(ledger);
   let range: SealRange | undefined;
   let auditFailed: boolean;
   if (cache) {
@@ -60,16 +75,20 @@ export async function confirmPending(ledger: BidLedger, draft: string, id: strin
     }
     if (!cache.pendingAuditFailed) {
       const names = [...cache.ranges.keys()].filter(candidate => candidate.startsWith('_Seal_P_'));
-      cache.pendingAuditFailed = new Set(auditSealPending(documentXml, names).map(issue => issue.id));
+      cache.pendingAuditFailed = new Set(auditSealPending(documentXml, names, mediaIds).map(issue => issue.id));
     }
     range = cache.ranges.get(name);
     auditFailed = cache.pendingAuditFailed.has(name);
   } else {
     range = sealRanges(documentXml).find(candidate => candidate.name === name);
-    auditFailed = auditSealPending(documentXml, [name]).length > 0;
+    auditFailed = auditSealPending(documentXml, [name], mediaIds).length > 0;
   }
   if (!range || auditFailed) throw new Error('待定范围缺失或黄标不完整，请重新核对');
-  item.confirmation = await signAuthorization(secret, { kind: 'confirm', project: context.root, item: id, fingerprint: pendingFingerprint(item, range.text, context) });
+  const effectiveParts = parts ?? cache?.parts;
+  if ((item.media || mediaIds.has(name) || rangeContainsMediaObjects(documentXml, range)) && !effectiveParts) {
+    throw new Error('确认包含图片或嵌入对象的待定项需要完整文档包以校验媒体指纹');
+  }
+  item.confirmation = await signAuthorization(secret, { kind: 'confirm', project: context.root, item: id, fingerprint: pendingFingerprint(item, pendingRangeFingerprintValue(documentXml, range, effectiveParts), context) });
   item.status = 'confirmed';
 }
 

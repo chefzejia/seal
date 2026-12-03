@@ -26,6 +26,7 @@ export interface TypographyParagraphSpec extends TypographyRunSpec {
   lineSpacing?: number;
   firstLineIndentChars?: number;
   keepNext?: boolean;
+  pageBreakBefore?: boolean;
 }
 
 export interface TypographyTableBodySpec extends TypographyRunSpec {
@@ -83,6 +84,7 @@ const PARAGRAPH_KEYS = new Set([
   "lineSpacing",
   "firstLineIndentChars",
   "keepNext",
+  "pageBreakBefore",
 ]);
 const TABLE_BODY_KEYS = new Set([...RUN_KEYS, "alignment", "lineRule", "lineSpacing"]);
 const TABLE_HEADER_KEYS = new Set([...RUN_KEYS, "alignment", "fillColor"]);
@@ -227,6 +229,9 @@ function validateParagraphSpec(raw: unknown, context: string): TypographyParagra
   }
   if (obj.keepNext !== undefined) {
     out.keepNext = assertBoolean(obj.keepNext, `${context}.keepNext`);
+  }
+  if (obj.pageBreakBefore !== undefined) {
+    out.pageBreakBefore = assertBoolean(obj.pageBreakBefore, `${context}.pageBreakBefore`);
   }
   if (Object.keys(out).length === 0) {
     throw new Error(`${context} 至少需要配置一项排版属性`);
@@ -436,6 +441,16 @@ export function buildParagraphPrXml(
     parts.push("<w:keepNext/>");
   } else if (spec?.keepNext === false) {
     parts.push('<w:keepNext w:val="0"/>');
+  }
+
+  if (spec?.pageBreakBefore === true) {
+    parts.push("<w:pageBreakBefore/>");
+  } else if (spec?.pageBreakBefore === false) {
+    parts.push('<w:pageBreakBefore w:val="0"/>');
+  }
+
+  if (spec?.lineSpacing !== undefined) {
+    parts.push('<w:snapToGrid w:val="0"/>');
   }
 
   if (
@@ -713,6 +728,22 @@ export function mergeParagraphPrXml(
     additions.push({
       name: "w:keepNext",
       xml: spec.keepNext ? "<w:keepNext/>" : '<w:keepNext w:val="0"/>',
+    });
+  }
+
+  if (spec.pageBreakBefore !== undefined) {
+    replacedTags.add("w:pageBreakBefore");
+    additions.push({
+      name: "w:pageBreakBefore",
+      xml: spec.pageBreakBefore ? "<w:pageBreakBefore/>" : '<w:pageBreakBefore w:val="0"/>',
+    });
+  }
+
+  if (spec.lineSpacing !== undefined) {
+    replacedTags.add("w:snapToGrid");
+    additions.push({
+      name: "w:snapToGrid",
+      xml: '<w:snapToGrid w:val="0"/>',
     });
   }
 

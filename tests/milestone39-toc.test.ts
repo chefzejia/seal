@@ -288,7 +288,7 @@ test('M39 toc: negative controls reject no-heading, cell address, bad maxLevel, 
     { op: 'insert_toc', at: 't:0/r:0', position: 'after' },
     { op: 'insert_toc', at: 'p:99', position: 'after' },
     { op: 'insert_toc', at: 'p:0', position: 'after', maxLevel: 0 },
-    { op: 'insert_toc', at: 'p:0', position: 'after', maxLevel: 4 },
+    { op: 'insert_toc', at: 'p:0', position: 'after', maxLevel: 7 },
     { op: 'insert_toc', at: 'p:0', position: 'after', maxLevel: 1.5 },
     { op: 'insert_toc', at: 'p:0', position: 'inside' },
     { op: 'insert_toc', at: 'p:0', position: 'after', pending: { category: '其他', note: '不允许' } },
@@ -684,7 +684,7 @@ test('M39 cli & dsh: runProject edit with insert_toc, tool description, and seal
 
   // Tool schema description & SEAL_BID_SKILL check
   const toolsSource = await fs.readFile(path.join(process.cwd(), 'src/shells/dsh/project-tools.ts'), 'utf8');
-  assert.ok(toolsSource.includes('insert_toc(at, position: before|after, maxLevel?)'));
+  assert.ok(toolsSource.includes('insert_toc(at, position: before|after, maxLevel?: 1..6)'));
   assert.match(SEAL_BID_SKILL.content, /insert_toc/);
   assert.match(SEAL_BID_SKILL.content, /目录.*占位/);
 });

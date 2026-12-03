@@ -346,7 +346,7 @@ test("slice4: pure OOXML builders, legacy byte-identity, and markdownBlocks styl
     },
     { pStyle: "Heading1", outlineLvl: 0, defaultKeepNext: true },
   );
-  assertXmlChildOrder(pPrStyled, ["w:pStyle", "w:keepNext", "w:spacing", "w:ind", "w:jc", "w:rPr"]);
+  assertXmlChildOrder(pPrStyled, ["w:pStyle", "w:keepNext", "w:snapToGrid", "w:spacing", "w:ind", "w:jc", "w:rPr"]);
   assert.doesNotMatch(pPrStyled, /<w:outlineLvl/);
   assert.match(pPrStyled, /w:before="240" w:after="120" w:line="480" w:lineRule="exact"/);
   assert.match(pPrStyled, /w:firstLineChars="200" w:firstLine="640"/);
@@ -355,7 +355,7 @@ test("slice4: pure OOXML builders, legacy byte-identity, and markdownBlocks styl
     { keepNext: false, lineRule: "atLeast", lineSpacing: 20, firstLineIndentChars: 0 },
     { outlineLvl: 1, defaultKeepNext: true },
   );
-  assertXmlChildOrder(pPrUnstyled, ["w:keepNext", "w:spacing", "w:ind", "w:outlineLvl"]);
+  assertXmlChildOrder(pPrUnstyled, ["w:keepNext", "w:snapToGrid", "w:spacing", "w:ind", "w:outlineLvl"]);
   assert.match(pPrUnstyled, /<w:keepNext w:val="0"\/>/);
   assert.match(pPrUnstyled, /w:line="400" w:lineRule="atLeast"/);
   assert.match(pPrUnstyled, /<w:ind w:firstLineChars="0" w:firstLine="0"\/>/);
@@ -389,15 +389,15 @@ test("slice4: pure OOXML builders, legacy byte-identity, and markdownBlocks styl
   };
 
   const rendered = markdownBlocks(`${sampleMd}\n\n## 无样式二级标题`, { headingStyles, widthTwips: 8306, typography: spec });
-  // H1 with style keeps pStyle, omits outlineLvl, adds alignment & black font 16pt
-  assert.match(rendered.xml, /<w:pStyle w:val="Heading1"\/><w:spacing w:before="240" w:after="120"\/><w:jc w:val="center"\/>/);
+  // H1 with style keeps pStyle, keepNext, omits outlineLvl, adds alignment & black font 16pt
+  assert.match(rendered.xml, /<w:pStyle w:val="Heading1"\/><w:keepNext\/><w:spacing w:before="240" w:after="120"\/><w:jc w:val="center"\/>/);
   // H2 without style emits keepNext + outlineLvl="1", and bold:false produces explicit w:val="0"
   assert.match(rendered.xml, /<w:pPr><w:keepNext\/><w:outlineLvl w:val="1"\/><w:rPr><w:rFonts[^>]*w:eastAsia="黑体"[^>]*\/><w:b w:val="0"\/><w:bCs w:val="0"\/><w:sz w:val="28"\/><w:szCs w:val="28"\/><\/w:rPr><\/w:pPr>/);
   // Body inline bold & italic preserve eastAsiaFont & color & sz=24
   assert.match(rendered.xml, /<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"\/><w:b\/><w:bCs\/><w:color w:val="222222"\/><w:sz w:val="24"\/><w:szCs w:val="24"\/><\/w:rPr><w:t xml:space="preserve">加粗<\/w:t><\/w:r>/);
   assert.match(rendered.xml, /<w:r><w:rPr><w:rFonts w:ascii="Times New Roman" w:hAnsi="Times New Roman" w:eastAsia="宋体" w:cs="Times New Roman"\/><w:i\/><w:iCs\/><w:color w:val="222222"\/><w:sz w:val="24"\/><w:szCs w:val="24"\/><\/w:rPr><w:t xml:space="preserve">斜体<\/w:t><\/w:r>/);
   // List prefix run carries font + size, and list spacing resets to auto (360) instead of inheriting body exact
-  assert.match(rendered.xml, /<w:spacing w:line="360" w:lineRule="auto"\/><w:ind w:firstLineChars="0" w:firstLine="0"\/><w:jc w:val="both"\/>/);
+  assert.match(rendered.xml, /<w:snapToGrid w:val="0"\/><w:spacing w:line="360" w:lineRule="auto"\/><w:ind w:firstLineChars="0" w:firstLine="0"\/><w:jc w:val="both"\/>/);
   assert.match(rendered.xml, /<w:r><w:rPr><w:rFonts[^>]*w:eastAsia="宋体"[^>]*\/><w:color w:val="222222"\/><w:sz w:val="24"\/><w:szCs w:val="24"\/><\/w:rPr><w:t xml:space="preserve">• <\/w:t><\/w:r>/);
   // Table borders, shading, padding, body font fallback, 10.5pt (21 half-pt), and NO firstLineIndent inside table
   assert.match(rendered.xml, /<w:top w:val="single" w:sz="6" w:space="0" w:color="4472C4"\/>/);

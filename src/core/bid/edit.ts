@@ -8,8 +8,8 @@ import { validatePackageStructure } from '../docx/package-structure.js';
 import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from '../docx/markdown.js';
 import { layoutBox } from '../docx/layout.js';
 import { startCellBlocks, terminateCellBlocks, type ImageAlignment } from '../docx/image-insert.js';
-import { extractFirstRunPr, isMergedContinuation, parseDocumentBody, parseRowCells, xmlElements } from '../docx/xml.js';
-import { editTextDocument, editTextDocumentWithMeta, pendingImageLabel, type DocumentEdit } from '../docx/text-document.js';
+import { extractFirstRunPr, injectPageBreakBefore, isMergedContinuation, parseDocumentBody, parseRowCells, xmlElements } from '../docx/xml.js';
+import { editTextDocument, editTextDocumentWithMeta, type DocumentEdit } from '../docx/text-document.js';
 import type { TypographySpec } from '../docx/typography.js';
 import { previewDocxBlockKinds } from '../docx/block-import.js';
 import { cellStyleSource, resolveCheckTarget, resolveTextTarget, type AppliedTocEffect, type TextBatchEdit } from '../docx/text-batch.js';
@@ -21,6 +21,26 @@ import { displayedFactValue, type FactResolution, type FactSource } from './fact
 
 async function documentXml(bytes: Uint8Array): Promise<string> {
   return new TextDecoder('utf-8', { fatal: true }).decode((await validatePackageStructure(bytes)).get('word/document.xml')!);
+}
+
+function isVerifiedHistoricalRecordAmount(
+  value: string,
+  sources: readonly FactSource[],
+  spans: readonly { start: number; end: number; source: FactSource }[],
+): boolean {
+  if (!sources.length || !value.trim()) return false;
+  if (!sources.every(source => !source.media && source.verified === true && !!source.recordId && /^\{\{record:[^.]+\.amount\}\}$/.test(source.reference))) {
+    return false;
+  }
+  const sorted = [...spans].filter(span => !span.source.media).sort((a, b) => a.start - b.start);
+  let remaining = '';
+  let cursor = 0;
+  for (const span of sorted) {
+    if (span.start > cursor) remaining += value.slice(cursor, span.start);
+    cursor = Math.max(cursor, span.end);
+  }
+  remaining += value.slice(cursor);
+  return !/(?:万(?!元)|亿(?!元)|[0-9\uFF10-\uFF19〇零一二两俩三四五六七八九十廿卅百千壹贰叁肆伍陆柒捌玖拾佰仟貳參%％‰])/.test(remaining);
 }
 
 export type ResolvedKbCopy =
@@ -44,11 +64,11 @@ export type ResolvedKbCopy =
       sourceDocxRel: string;
     };
 
-type PublicTextEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'mark_fact' }>;
+type PublicTextEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'mark_fact' | 'mark_pending_media' }>;
 type WordAgentEdit = (
   | PublicTextEdit
   | { op: 'insert_image'; at: string; image: string; replaceText?: string; alignment?: ImageAlignment }
-  | { op: 'copy_from_kb'; at: string; position: 'before' | 'after'; kbId: string; mode?: 'auto' | 'docx' | 'markdown' }
+  | { op: 'copy_from_kb'; at: string; position: 'before' | 'after'; kbId: string; mode?: 'auto' | 'docx' | 'markdown'; pageBreakBefore?: boolean }
 ) & { pending?: { category: PendingCategory; note: string }; thirdPartyHolder?: string };
 export type DismissHintsEdit =
   | { op: 'dismiss_hints'; targets: Array<{ at: string; blanks?: number[] }>; reason: string }
@@ -625,9 +645,9 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     return id ? [Number(id)] : [];
   });
   let nextBookmark = Math.max(0, ...existingIds) + 1;
-  const newPending = (reasons: ReturnType<typeof pendingReasons>, originalHighlights: Array<string | null>): { item: PendingRecord; seal: { name: string; id: number } } => {
+  const newPending = (reasons: ReturnType<typeof pendingReasons>, originalHighlights: Array<string | null>, media = false): { item: PendingRecord; seal: { name: string; id: number } } => {
     const id = sha256Hex(JSON.stringify([name, sha256Hex(old), ledger.pending.length, added.length, reasons])).slice(0, 24);
-    const item: PendingRecord = { id, draft: name, category: reasons[0].category, note: reasons[0].note, reasons, status: 'open', originalHighlights };
+    const item: PendingRecord = { id, draft: name, category: reasons[0].category, note: reasons[0].note, reasons, status: 'open', originalHighlights, ...(media ? { media: true } : {}) };
     added.push(item);
     return { item, seal: { name: `_Seal_P_${id}`, id: nextBookmark++ } };
   };
@@ -859,7 +879,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
   }
   for (const operation of operations) {
     if (!operation || typeof operation !== 'object' || !['replace', 'set_cell', 'check', 'mark_pending', 'delete', 'insert_rows', 'insert', 'copy_from_kb', 'insert_image', 'insert_toc'].includes(operation.op) || typeof operation.at !== 'string') throw new Error('编辑操作无效或尚不支持');
-    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown'], copy_from_kb: ['position', 'kbId', 'mode'], insert_image: ['image', 'replaceText', 'alignment'], insert_toc: ['position', 'maxLevel'] };
+    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown', 'pageBreakBefore'], copy_from_kb: ['position', 'kbId', 'mode', 'pageBreakBefore'], insert_image: ['image', 'replaceText', 'alignment'], insert_toc: ['position', 'maxLevel'] };
     if (Object.keys(operation).some(key => !['op', 'at', 'pending', 'thirdPartyHolder', ...fields[operation.op]].includes(key))) throw new Error('编辑操作包含不支持的参数');
     if (operation.op === 'insert_toc') {
       const validatedToc = validateInsertTocEdit(xml, operation);
@@ -870,6 +890,9 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       }
       pushPrepared(operation, { op: 'insert_toc', ...validatedToc });
       continue;
+    }
+    if ((operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.pageBreakBefore !== undefined && typeof operation.pageBreakBefore !== 'boolean') {
+      throw new Error('pageBreakBefore 必须为布尔值');
     }
     if ((operation.op === 'replace' || operation.op === 'set_cell') && typeof operation.value !== 'string' || operation.op === 'check' && (typeof operation.option !== 'string' || typeof operation.checked !== 'boolean') || operation.op === 'mark_pending' && !operation.pending || operation.op === 'insert_rows' && (!['after', 'replace'].includes(operation.mode) || !Array.isArray(operation.rows)) || operation.op === 'insert' && (!['after', 'before'].includes(operation.position) || typeof operation.markdown !== 'string') || operation.op === 'copy_from_kb' && (!['after', 'before'].includes(operation.position) || typeof operation.kbId !== 'string' || !operation.kbId.trim() || (operation.mode !== undefined && !['auto', 'docx', 'markdown'].includes(operation.mode)))) throw new Error('编辑操作参数无效');
     if (operation.op === 'copy_from_kb' && operation.thirdPartyHolder !== undefined) throw new Error('copy_from_kb 不支持 thirdPartyHolder（写作素材无持证主体）');
@@ -891,9 +914,13 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     let reasons: ReturnType<typeof pendingReasons> = [];
     if (operation.op === 'replace' || operation.op === 'set_cell' || operation.op === 'check' || operation.op === 'mark_pending') {
       const writeValue = operation.op === 'replace' || operation.op === 'set_cell' ? operation.value : '';
+      const verifiedRecordAmount = (operation.op === 'replace' || operation.op === 'set_cell') && !!textFact && writeValue === textFact.value
+        ? isVerifiedHistoricalRecordAmount(writeValue, textFact.sources, textFact.spans)
+        : false;
       reasons = pendingReasons({
         context: `${editableText(element.xml)} ${cellFieldLabel(xml, operation.at, operations)} ${writeValue}`,
         unverifiedFact,
+        verifiedRecordAmount,
         declared: operation.pending,
       });
     } else if (operation.op === 'insert_image') {
@@ -926,7 +953,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const holder = fact?.sources.find(source => source.media)?.thirdPartyHolder;
       const caption = holder === undefined ? '' : `持证方：${holder}`;
       const isPending = reasons.length > 0;
-      const label = (isPending ? pendingImageLabel() : '') + caption;
+      const label = caption;
       const visible = label ? label + '\n' : label;
       let block = label && operation.at.includes('/c:') ? '<w:tbl/>' : '<w:p/>';
       if (label && isCellEdgeBlock(xml, operation.at, 'last')) block = terminateCellBlocks(block);
@@ -937,7 +964,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       }
       if (mediaFact && fact) {
         if (isPending) {
-          const item = newPending(reasons, Array(visible.length).fill(null));
+          const item = newPending(reasons, Array(visible.length).fill(null), true);
           imageSeal = item.seal;
           imagePending.add(operation);
           addFactFill(operation, fact, item.item.id, 'pending', visible);
@@ -946,7 +973,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           addFactFill(operation, fact, imageSeal.name.slice('_Seal_F_'.length), 'fact', visible);
         }
       } else if (isPending) {
-        const item = newPending(reasons, Array(visible.length).fill(null));
+        const item = newPending(reasons, Array(visible.length).fill(null), true);
         imageSeal = item.seal;
         imagePending.add(operation);
       }
@@ -1023,6 +1050,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           await previewDocxBlockKinds(resolvedCopy!.sourceDocxBytes, resolvedCopy!.sourceRange, {
             beforeFirst: operation.position === 'before' && isCellEdgeBlock(xml, operation.at, 'first'),
             afterLast: operation.position === 'after' && isCellEdgeBlock(xml, operation.at, 'last'),
+            pageBreakBefore: operation.pageBreakBefore,
           }),
         );
         pushPrepared(operation, {
@@ -1031,7 +1059,8 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           position: operation.position,
           sourceDocx: resolvedCopy!.sourceDocxBytes,
           sourceRange: resolvedCopy!.sourceRange,
-          pendingImages: reasons.length > 0,
+          ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}),
+          pendingImages: false,
           copySeal,
         });
         continue;
@@ -1049,13 +1078,19 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const imageCaptions: Array<string | undefined> = [];
       const imageSeals = parsed.images.map((_, imageIndex) => {
         const source = mediaSources.find(item => item.imageIndex === imageIndex);
-        if (!source) return undefined;
+        if (!source) {
+          if (reasons.length && !range) {
+            const { seal } = newPending(reasons, [], true);
+            return seal;
+          }
+          return undefined;
+        }
         const caption = source.thirdPartyHolder === undefined ? '' : `持证方：${source.thirdPartyHolder}`;
         imageCaptions[imageIndex] = caption;
         const sourceFact: FactResolution = { value: '', sources: [source], spans: [], verified: source.verified };
         if (!source.verified) {
-          const label = pendingImageLabel(imageIndex) + caption + '\n';
-          const { item, seal } = newPending([{ category: '待核对', note: '图片证据未核实或效期、主体未知', source: 'unverified' }], Array(label.length).fill(null));
+          const label = caption ? caption + '\n' : '';
+          const { item, seal } = newPending([{ category: '待核对', note: '图片证据未核实或效期、主体未知', source: 'unverified' }], Array(label.length).fill(null), true);
           addFactFill(operation, sourceFact, item.id, 'pending', label);
           return seal;
         }
@@ -1064,8 +1099,9 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         return seal;
       });
       const width = layoutBox(xml, position, { stylesXml: new TextDecoder().decode((await validatePackageStructure(input.old)).get('word/styles.xml') ?? new Uint8Array()) }).width / 635;
-      const pictureBlocks = new Map(parsed.images.flatMap((image, index) => [[image.placeholder, { paragraph: '<w:p/>', width, atomic: !!imageCaptions[index] || !!imageSeals[index]?.name.startsWith('_Seal_P_') || reasons.length > 0 }] as const]));
+      const pictureBlocks = new Map(parsed.images.flatMap((image, index) => [[image.placeholder, { paragraph: '<w:p/>', width, atomic: !!imageCaptions[index] }] as const]));
       let content = layoutCaptionedImages(markdownBlocks(effectiveMarkdown, { tokens: parsed.tokens, widthTwips: width, typography: input.typography }).xml, pictureBlocks, operation.at.includes('/c:'));
+      if (operation.pageBreakBefore) content = injectPageBreakBefore(content);
       if (operation.position === 'after' && isCellEdgeBlock(xml, operation.at, 'last')) content = terminateCellBlocks(content);
       if (operation.position === 'before' && isCellEdgeBlock(xml, operation.at, 'first')) content = startCellBlocks(content);
       let copySeal: { name: string; id: number } | undefined;
@@ -1075,7 +1111,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         copySeal = { name: `_Seal_C_${copyId}`, id: nextBookmark++ };
       }
       insertionBlocks.set(operation, parseDocumentBody(`<w:document><w:body>${content}</w:body></w:document>`).blocks);
-      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: effectiveMarkdown, yellow: false, pendingImages: reasons.length > 0, images: effectiveImages, imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals, ...(copySeal ? { copySeal } : {}) }); continue;
+      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: effectiveMarkdown, ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}), yellow: false, pendingImages: false, images: effectiveImages, imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals, ...(copySeal ? { copySeal } : {}) }); continue;
     }
     if (operation.op === 'insert_rows') {
       if (reasons.length) inserted.set(operation, reasons);
@@ -1379,10 +1415,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     const collectUnits = (nodes: ReturnType<typeof bodyViewNodes>) => {
       for (const node of nodes) {
         if (node.kind === 'paragraph') {
-          let text = editableText(node.xml).replace(/\r\n/g, '\n');
-          if (node.xml.includes('<w:drawing') || node.xml.includes('<w:pict')) {
-            text = text.replace(/^（图片待核对\d*）\n?/, '');
-          }
+          const text = editableText(node.xml).replace(/\r\n/g, '\n');
           if (text.trim().length > 0) expectedUnits.push(text);
         } else {
           collectUnits(node.children);
@@ -1519,9 +1552,14 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         const label = combineCellLabel(headerText, entry.colIdx, targetRanges, effectiveHeaderRanges, rowValues[0] ?? '');
         const cellText = entry.paragraphs.map(p => p.text).join('\n');
         const cellFacts = factsByCell.get(`${entry.rowIdx}:${entry.colIdx}`) ?? [];
+        const verifiedRecordAmount = entry.paragraphs.every(paragraph => {
+          const paraFacts = cellFacts.filter(m => m.address === paragraph.address);
+          return isVerifiedHistoricalRecordAmount(paragraph.text, paraFacts.map(m => m.source), paraFacts);
+        });
         const cellReasons = pendingReasons({
           context: `${cellText} ${label}`,
           unverifiedFact: cellFacts.some(m => !m.source.verified),
+          verifiedRecordAmount,
         });
         if (cellReasons.length) {
           for (const paragraph of entry.paragraphs) {
@@ -1550,6 +1588,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     const insertedOriginals: Array<string | null> = [];
     const insertedParagraphs: InsertedParagraph[] = [];
     const pendingSlices: Array<{ address: string; start: number; end: number; text: string; itemId: string }> = [];
+    let pendingMediaCount = 0;
     const addParagraphs = (nodes: ReturnType<typeof bodyViewNodes>) => {
       for (const node of nodes) {
         if (node.kind === 'paragraph') {
@@ -1573,8 +1612,9 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
               marking.push({ op: 'mark_pending', at: node.address, span: { start: 0, end: value.length } });
             } else if (reasons?.length) {
               // A drawing has XML extent even when it contributes no visible characters.
-              const kbCopyForOp = operation.op === 'copy_from_kb' ? input.kbCopies?.get(operation) : undefined;
-              const images = (operation.op === 'insert' || operation.op === 'copy_from_kb') && (operation.op === 'copy_from_kb' ? (kbCopyForOp?.mode === 'markdown' ? kbCopyForOp.mediaSources.length > 0 : false) : fact?.sources.some(source => source.media)) ? sealRanges(node.xml) : [];
+              const images = (operation.op === 'insert' || operation.op === 'copy_from_kb')
+                ? sealRanges(node.xml).filter(range => range.name.startsWith('_Seal_P_') || range.name.startsWith('_Seal_F_'))
+                : [];
               let start = 0;
               for (const image of [...images, { start: value.length, end: value.length }]) {
                 const end = image.start;
@@ -1587,6 +1627,10 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
                 start = image.end;
               }
             }
+          } else if (!containing && reasons?.length && /<w:(?:drawing|pict|object)\b/.test(node.xml) && sealRanges(node.xml).length === 0) {
+            const { seal } = newPending(reasons, [], true);
+            marking.push({ op: 'mark_pending_media', at: node.address, seal });
+            pendingMediaCount++;
           }
         } else addParagraphs(node.children);
       }
@@ -1597,7 +1641,8 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       input.kbCopies?.get(operation)?.mode === 'docx' &&
       reasons?.length &&
       !containing &&
-      pendingSlices.length === 0
+      pendingSlices.length === 0 &&
+      pendingMediaCount === 0
     ) {
       throw new Error('待定知识库复制范围不含可见文本或图片，无法生成待定确认项');
     }

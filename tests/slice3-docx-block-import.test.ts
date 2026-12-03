@@ -1233,8 +1233,7 @@ test('slice3 regression P1 #1: image-only DOCX copy with explicit pending create
   const draftBytes = await fs.readFile(path.join(created.root, 'draft/main.docx'));
   const draftParts = await validatePackageStructure(draftBytes);
   const draftXml = dec.decode(draftParts.get('word/document.xml')!);
-  assert.match(draftXml, /（图片待核对1）/);
-  assert.match(draftXml, /<w:highlight w:val="yellow"\/>/);
+  assert.doesNotMatch(draftXml, /（图片待核对/);
   assert.equal(sealCopyRanges(draftXml).length, 1);
   assert.equal(sealRanges(draftXml).filter((r) => r.name.startsWith('_Seal_P_')).length, 1);
 
@@ -1262,7 +1261,7 @@ test('slice3 regression P1 #1: image-only DOCX copy with explicit pending create
   const finalXml = dec.decode(finalParts.get('word/document.xml')!);
   assert.equal(sealCopyRanges(finalXml).length, 0);
   assert.equal(sealRanges(finalXml).length, 0);
-  assert.match(finalXml, /（图片待核对1）/);
+  assert.doesNotMatch(finalXml, /（图片待核对/);
   assert.doesNotMatch(finalXml, /<w:highlight w:val="yellow"\/>/);
   assert.match(finalXml, /<w:drawing>/);
   assert.deepEqual(auditImageLayout(finalXml, dec.decode(finalParts.get('word/styles.xml')!)), []);

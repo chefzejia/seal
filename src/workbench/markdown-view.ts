@@ -1,4 +1,7 @@
-import { marked, type Token, type Tokens } from "marked";
+import type { Token, Tokens } from "marked";
+import { createCjkMarked } from "../core/docx/cjk-markdown.js";
+
+const viewMarked = createCjkMarked({ gfm: true, breaks: false });
 
 export type MarkdownInline =
   | { kind: "text"; text: string }
@@ -299,6 +302,6 @@ function mapBlocks(tokens: readonly Token[] | undefined, depth: number): Markdow
 /** Parse KB Markdown text into an XSS-safe block/inline AST for React rendering. */
 export function parseMarkdownBlocks(source: string): MarkdownBlock[] {
   if (typeof source !== "string" || !source.trim()) return [];
-  const tokens = marked.lexer(source, { gfm: true, breaks: false });
+  const tokens = viewMarked.lexer(source);
   return mapBlocks(tokens, 0);
 }

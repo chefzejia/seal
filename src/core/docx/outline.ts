@@ -69,6 +69,75 @@ export function headingStyles(stylesXml: string): Map<number, string> {
   return byLevel;
 }
 
+/** Return only template heading styles safe to reuse on generated headings (rejects underlined, centered H3+, or sub-10.5pt H1..H4 styles). */
+export function usableHeadingStyles(stylesXml: string): Map<number, string> {
+  const styles = wordStyles(stylesXml), byLevel = new Map<number, string>();
+  if (!stylesXml) return byLevel;
+  const elements = xmlElements(stylesXml);
+  const child = (parent: number, name: string) =>
+    parent < 0 ? -1 : elements.findIndex(el => el.parent === parent && el.name === name);
+  const root = elements.findIndex(el => el.name === 'w:styles');
+  const styleIndexById = new Map<string, number>();
+  for (let idx = 0; idx < elements.length; idx++) {
+    const el = elements[idx];
+    if (el.parent === root && el.name === 'w:style') {
+      const attrs = xmlAttributes(stylesXml, el);
+      if ((attrs.get('w:type') ?? 'paragraph') === 'paragraph') {
+        const id = attrs.get('w:styleId');
+        if (id && !styleIndexById.has(id)) styleIndexById.set(id, idx);
+      }
+    }
+  }
+  const defaults = child(root, 'w:docDefaults');
+  const defaultPPr = child(child(defaults, 'w:pPrDefault'), 'w:pPr');
+  const defaultRPr = child(child(defaults, 'w:rPrDefault'), 'w:rPr');
+  const isFlagOn = (val: string | undefined) => val === undefined || !/^(?:0|false|off)$/i.test(val);
+
+  for (const style of styles.styles.values()) {
+    if (style.type !== 'paragraph') continue;
+    const chain = styleChain(styles, style.id, 'paragraph');
+    const level = headingLevel(chain);
+    if (!level || byLevel.has(level)) continue;
+    let jc: string | undefined;
+    let underline = false;
+    let strike = false;
+    let dstrike = false;
+    let vanish = false;
+    let fontSizeHalfPt: number | undefined;
+    const applyLayer = (pPr: number, rPr: number) => {
+      const jcEl = child(pPr, 'w:jc');
+      if (jcEl >= 0) jc = xmlAttributes(stylesXml, elements[jcEl]).get('w:val')?.toLowerCase();
+      const uEl = child(rPr, 'w:u');
+      if (uEl >= 0) {
+        const val = xmlAttributes(stylesXml, elements[uEl]).get('w:val')?.toLowerCase();
+        underline = val === undefined ? true : !['none', '0', 'false', 'off'].includes(val);
+      }
+      const strikeEl = child(rPr, 'w:strike');
+      if (strikeEl >= 0) strike = isFlagOn(xmlAttributes(stylesXml, elements[strikeEl]).get('w:val'));
+      const dstrikeEl = child(rPr, 'w:dstrike');
+      if (dstrikeEl >= 0) dstrike = isFlagOn(xmlAttributes(stylesXml, elements[dstrikeEl]).get('w:val'));
+      const vanishEl = child(rPr, 'w:vanish');
+      if (vanishEl >= 0) vanish = isFlagOn(xmlAttributes(stylesXml, elements[vanishEl]).get('w:val'));
+      const szEl = child(rPr, 'w:sz');
+      const szCsEl = szEl >= 0 ? szEl : child(rPr, 'w:szCs');
+      if (szCsEl >= 0) {
+        const val = xmlAttributes(stylesXml, elements[szCsEl]).get('w:val');
+        if (val && /^\d+$/.test(val)) fontSizeHalfPt = Number(val);
+      }
+    };
+    applyLayer(defaultPPr, defaultRPr);
+    for (const item of chain) {
+      const idx = styleIndexById.get(item.id) ?? -1;
+      applyLayer(child(idx, 'w:pPr'), child(idx, 'w:rPr'));
+    }
+    if (underline || strike || dstrike || vanish) continue;
+    if (level >= 3 && (jc === 'center' || jc === 'right')) continue;
+    if (level <= 4 && fontSizeHalfPt !== undefined && fontSizeHalfPt < 21) continue;
+    byLevel.set(level, style.id);
+  }
+  return byLevel;
+}
+
 export function outline(documentXml: string, stylesXml = ''): OutlineSection[] {
   const styles = wordStyles(stylesXml), nodes = bodyViewNodes(documentXml);
   const blocks = parseDocumentBody(documentXml).blocks.filter(block => block.kind === 'paragraph' || block.kind === 'table');

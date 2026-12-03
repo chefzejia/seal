@@ -137,6 +137,29 @@ export function layoutBox(documentXml: string, position: number, options: { styl
   const captionLines = options.caption ? options.caption.split('\n').reduce((sum, line) => sum + Math.max(1, Math.ceil(Array.from(line).length / glyphs)), 0) : 0;
   const linePitch = Math.max(300, number(child(section, 'w:docGrid'), 'w:linePitch'));
   let height = pageHeight - 360 - (captionLines ? linePitch * (captionLines + 2) : 0);
+  if (cells.length === 0 && paragraph >= 0 && options.paragraph !== false) {
+    const body = nodes.findIndex(node => node.name === 'w:body');
+    if (body >= 0 && nodes[paragraph].parent === body) {
+      const bodyBlocks = nodes.flatMap((node, idx) =>
+        node.parent === body && ['w:p', 'w:tbl', 'w:sdt', 'w:customXml'].includes(node.name) ? [idx] : [],
+      );
+      const posInBody = bodyBlocks.indexOf(paragraph);
+      if (posInBody > 0 && !paragraphs.pageBreakBefore(paragraph)) {
+        let keptHeight = 0;
+        for (let step = 1; step <= 4 && posInBody - step >= 0; step++) {
+          const prevIdx = bodyBlocks[posInBody - step];
+          if (nodes[prevIdx].name !== 'w:p') break;
+          const prevXml = documentXml.slice(nodes[prevIdx].start, nodes[prevIdx].end);
+          if (/<w:(?:drawing|pict|object)\b/.test(prevXml)) break;
+          if (/<w:br\b[^>]*\bw:type\s*=\s*["']page["']/.test(prevXml)) break;
+          if (!paragraphs.keepNext(prevIdx)) break;
+          keptHeight += paragraphs.measure(prevIdx, width).height + linePitch;
+          if (paragraphs.pageBreakBefore(prevIdx)) break;
+        }
+        height = Math.max(0, height - keptHeight);
+      }
+    }
+  }
   if (paragraph >= 0 && options.paragraph !== false && paragraphs.spacing(paragraph).get('w:lineRule') === 'exact') height = Math.min(height, Number(paragraphs.spacing(paragraph).get('w:line') ?? 240) - 120);
   const drawing = nodes.findIndex(node => node.name === 'w:drawing' && node.start <= position && position < node.end);
   for (const constraint of constraints) {

@@ -4,12 +4,12 @@ import type { HostPort } from '../host.js';
 import { applyTextBatch, applyTextBatchWithMeta, type AppliedTocEffect, type TextBatchEdit } from './text-batch.js';
 import { ensureUpdateFieldsSetting, hasCustomPageNumbering, patchTocPageNumbers, resolveTocPageNumbers } from './toc.js';
 import { writeZip } from './zip.js';
-import { headingStyles, xmlAttributes } from './outline.js';
+import { usableHeadingStyles, xmlAttributes } from './outline.js';
 import { imageParagraph, pendingImageLabel, prepareImage, startCellBlocks, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
 import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from './markdown.js';
 import { fitImageLayout, layoutBox } from './layout.js';
 import { isCellEdgeBlock, resolveAddress } from './addresses.js';
-import { extractFirstParagraphPr, sanitizeInsertedBodyParagraphPr, xmlElements } from './xml.js';
+import { extractFirstParagraphPr, injectPageBreakBefore, sanitizeInsertedBodyParagraphPr, xmlElements } from './xml.js';
 import { editableText, replaceVisibleRange } from './visible-surgery.js';
 import { remapCopiedIdentities, reserveCopiedIdentities, type RowIdentities } from './row-copies.js';
 import { importDocxBlocks } from './block-import.js';
@@ -18,7 +18,7 @@ import type { TypographySpec } from './typography.js';
 export type DocumentEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'insert' }> |
   (Extract<TextBatchEdit, { op: 'insert' }> & { images?: Uint8Array[]; pendingImages?: boolean; imageSeals?: Array<{ name: string; id: number } | undefined>; imageCaptions?: Array<string | undefined>; markdownLiterals?: ReadonlyMap<string, string>; copySeal?: { name: string; id: number } }) |
   { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } } |
-  { op: 'import_docx_blocks'; at: string; position: 'before' | 'after'; sourceDocx: Uint8Array; sourceRange: { from: string; to: string }; pendingImages?: boolean; copySeal?: { name: string; id: number } };
+  { op: 'import_docx_blocks'; at: string; position: 'before' | 'after'; sourceDocx: Uint8Array; sourceRange: { from: string; to: string }; pageBreakBefore?: boolean; pendingImages?: boolean; copySeal?: { name: string; id: number } };
 
 export { pendingImageLabel } from './image-insert.js';
 
@@ -49,7 +49,7 @@ export async function editTextDocumentWithMeta(
   }
   let extraXmlScratch = '';
   const stylesXml = styles ? new TextDecoder('utf-8', { fatal: true }).decode(styles) : '';
-  const headingMap = headingStyles(stylesXml);
+  const headingMap = usableHeadingStyles(stylesXml);
   for (const edit of edits) {
     if (edit.op === 'insert_image') {
       const target = resolveAddress(document, edit.at);
@@ -82,6 +82,7 @@ export async function editTextDocumentWithMeta(
         position: edit.position,
         sourceDocx: edit.sourceDocx,
         sourceRange: edit.sourceRange,
+        pageBreakBefore: edit.pageBreakBefore,
         pendingImages: edit.pendingImages,
         copySeal: edit.copySeal,
       });
@@ -106,18 +107,19 @@ export async function editTextDocumentWithMeta(
         const { placeholder } = parsed.images[index];
         const seal = edit.imageSeals?.[index];
         const pendingImage = seal?.name.startsWith('_Seal_P_') ?? false;
-        const pending = !!edit.yellow || pendingImage;
-        const label = pendingImage || !seal && (edit.yellow || edit.pendingImages) ? pendingImageLabel(index) : '';
+        const pending = !!edit.yellow || pendingImage || !!edit.pendingImages;
+        const label = edit.pendingImages ? pendingImageLabel(index) : '';
         const caption = edit.imageCaptions?.[index];
         const imagePosition = preview.indexOf(placeholder);
         if (imagePosition < 0 || preview.indexOf(placeholder, imagePosition + placeholder.length) >= 0) throw new Error('Markdown 图片位置不唯一');
         const imageOptions = { caption: label + (caption ?? ''), stylesXml, paragraph: false };
         const drawing = await prepareImage(parts, preview + drawings.join('') + extraXmlScratch, edit.images![index]);
         drawings.push(drawing);
-        const atomic = !!label || !!caption;
+        const atomic = !!caption || !!edit.pendingImages;
         captioned.set(placeholder, { paragraph: imageParagraph(drawing, label + (caption ?? ''), pending, seal, atomic, typography?.image?.defaultAlignment ?? 'left'), width: layoutBox(preview, imagePosition, imageOptions).width / 635, atomic });
       }
       content = layoutCaptionedImages(content, captioned, edit.at.includes('/c:'));
+      if (edit.pageBreakBefore) content = injectPageBreakBefore(content);
       if (edit.position === 'after' && isCellEdgeBlock(document, edit.at, 'last')) content = terminateCellBlocks(content);
       if (edit.position === 'before' && isCellEdgeBlock(document, edit.at, 'first')) content = startCellBlocks(content);
       if (edit.markdownLiterals?.size) {

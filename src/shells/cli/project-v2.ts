@@ -1168,9 +1168,9 @@ async function resolveOperations(
           operation.maxLevel !== undefined &&
           (typeof operation.maxLevel !== "number" ||
             !Number.isInteger(operation.maxLevel) ||
-            ![1, 2, 3].includes(operation.maxLevel))
+            ![1, 2, 3, 4, 5, 6].includes(operation.maxLevel))
         ) {
-          throw new Error("insert_toc 的 maxLevel 必须为 1、2 或 3");
+          throw new Error("insert_toc 的 maxLevel 必须为 1 至 6 的整数");
         }
         if (typeof operation.at !== "string" || !/^(?:p|t):(?:0|[1-9]\d*)$/.test(operation.at)) {
           throw new Error("insert_toc 仅支持正文顶层段落或表格地址（p:N 或 t:N）");

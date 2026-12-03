@@ -177,7 +177,7 @@ test('captioned images use independent unbreakable rows within an otherwise unch
     const cellAt = edit.op === 'insert_image' ? edit.at : cell;
     const doc = new TextDecoder().decode((await validatePackageStructure(output)).get('word/document.xml'));
     const blocks = bodyViewNodes(doc)[0].children[edit.op === 'insert_image' ? 1 : 0].children[edit.op === 'insert_image' ? 0 : 1].children;
-    assert.deepEqual(blocks.slice(-2).map(node => [node.kind, editableText(node.xml)]), [['table', (edit.op === 'insert' ? '（图片待核对1）' : '') + caption + '\n'], ['paragraph', '']]);
+    assert.deepEqual(blocks.slice(-2).map(node => [node.kind, editableText(node.xml)]), [['table', caption + '\n'], ['paragraph', '']]);
     const [range] = sealRanges(doc);
     const finalized = await finalizeDocument(output, base, { draftSha256: sha256Hex(output), baseSha256: sha256Hex(base), marks: [
       { id: 'explicit', state: 'confirmed', originalHighlights: Array(range.text.length).fill(null) },

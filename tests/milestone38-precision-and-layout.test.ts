@@ -339,7 +339,7 @@ test('M38 edit: insert prose with keywords stays white, while mixed verified/unv
   const fScopes = ranges.filter(r => r.name.startsWith('_Seal_F_'));
   const pScopes = ranges.filter(r => r.name.startsWith('_Seal_P_'));
   assert.deepEqual(fScopes.map(r => r.text), ['智造股份']);
-  assert.deepEqual(pScopes.map(r => r.text), ['王五', '（图片待核对1）\n']);
+  assert.deepEqual(pScopes.map(r => r.text), ['王五', '']);
 
   const techCheck = (await runProject(host, ['check', '--project', projectRoot, '--draft', 'tech'])) as {
     results: Record<string, Array<{ id?: string; value?: string }>>;
@@ -377,7 +377,7 @@ test('M38 xml: sanitizeInsertedBodyParagraphPr strips non-body structures and ce
   assert.match(rightAligned, /<w:jc w:val="left"\/>/);
 
   const justified = '<w:pPr><w:pStyle w:val="BodyText"/><w:jc w:val="both"/><w:spacing w:line="240"/></w:pPr>';
-  assert.equal(sanitizeInsertedBodyParagraphPr(justified), justified);
+  assert.equal(sanitizeInsertedBodyParagraphPr(justified), '<w:pPr><w:pStyle w:val="BodyText"/><w:snapToGrid w:val="0"/><w:jc w:val="both"/><w:spacing w:line="240"/></w:pPr>');
 
   // applyTextBatch insert path also sanitizes anchor pPr
   const docXml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>${p('居中提示', '<w:pPr><w:pStyle w:val="2"/><w:jc w:val="center"/><w:keepNext/><w:spacing w:after="100"/></w:pPr>')}<w:sectPr/></w:body></w:document>`;

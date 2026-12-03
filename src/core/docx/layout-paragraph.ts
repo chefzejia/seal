@@ -34,6 +34,23 @@ export function paragraphLayout(xml:string,stylesXml:string) {
     return {left:left+first,right,outside:left+first-hanging<0};
   };
   const spacing=(index:number)=>properties(index,'w:spacing').result;
+  const flag=(index:number,name:string)=>{
+    const {chain,pPr}=properties(index,name);
+    let active=false;
+    const apply=(source:string,list:typeof nodes,parent:number)=>{
+      const el=child(list,parent,name);
+      if(el<0)return;
+      const val=attrs(source,list,el).get('w:val');
+      active=val===undefined||!/^(?:0|false|off)$/i.test(val);
+    };
+    const defaults=styles.findIndex(node=>node.name==='w:pPrDefault');
+    apply(stylesXml,styles,child(styles,defaults,'w:pPr'));
+    for(const style of chain)apply(stylesXml,styles,child(styles,style,'w:pPr'));
+    apply(xml,nodes,pPr);
+    return active;
+  };
+  const keepNext=(index:number)=>flag(index,'w:keepNext');
+  const pageBreakBefore=(index:number)=>flag(index,'w:pageBreakBefore');
   const measure=(index:number,width:number)=>{
     const text=editableText(xml.slice(nodes[index].start,nodes[index].end)),size=font(index),ind=insets(index),space=spacing(index);
     const line=Number(space.get('w:line')??240),rule=space.get('w:lineRule');
@@ -50,5 +67,5 @@ export function paragraphLayout(xml:string,stylesXml:string) {
     const text=editableText(paragraph).slice(0,visibleOffsetBefore(paragraph,position-nodes[index].start));
     return Array.from(text.split('\n').at(-1)?.replace(/\t/g,'    ')??'').length*font(index);
   };
-  return {insets,spacing,measure,prefix};
+  return {insets,spacing,keepNext,pageBreakBefore,measure,prefix};
 }

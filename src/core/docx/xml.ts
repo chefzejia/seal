@@ -202,10 +202,23 @@ const STRIPPED_BODY_PPR_TAGS = new Set([
   'w:pPrChange',
 ]);
 
+const PPR_CHILD_ORDER = new Map<string, number>([
+  ['w:pStyle', 0], ['w:keepNext', 1], ['w:keepLines', 2], ['w:pageBreakBefore', 3],
+  ['w:framePr', 4], ['w:widowControl', 5], ['w:numPr', 6], ['w:suppressLineNumbers', 7],
+  ['w:pBdr', 8], ['w:shd', 9], ['w:tabs', 10], ['w:suppressAutoHyphens', 11],
+  ['w:kinsoku', 12], ['w:wordWrap', 13], ['w:overflowPunct', 14], ['w:topLinePunct', 15],
+  ['w:autoSpaceDE', 16], ['w:autoSpaceDN', 17], ['w:bidi', 18], ['w:adjustRightInd', 19],
+  ['w:snapToGrid', 20], ['w:spacing', 21], ['w:ind', 22], ['w:contextualSpacing', 23],
+  ['w:mirrorIndents', 24], ['w:suppressOverlap', 25], ['w:jc', 26], ['w:textDirection', 27],
+  ['w:textAlignment', 28], ['w:textboxTightWrap', 29], ['w:outlineLvl', 30], ['w:divId', 31],
+  ['w:cnfStyle', 32], ['w:rPr', 33], ['w:sectPr', 34], ['w:pPrChange', 35],
+]);
+
 /**
  * Strip non-body structural properties (including section properties and revision metadata)
  * and center/right alignment from an anchor `<w:pPr>` while keeping font/size (`<w:rPr>`),
- * spacing (`<w:spacing>`) and ordinary indentation (`<w:ind>`).
+ * spacing (`<w:spacing>`) and ordinary indentation (`<w:ind>`). Also disables grid snapping
+ * whenever explicit spacing is inherited so docGrid linePitch does not inflate line spacing.
  */
 export function sanitizeInsertedBodyParagraphPr(pPrXml: string): string {
   if (!pPrXml || !pPrXml.trim()) return '';
@@ -214,12 +227,9 @@ export function sanitizeInsertedBodyParagraphPr(pPrXml: string): string {
   if (root < 0) return '';
   const rootEl = elements[root];
   if (rootEl.openEnd === rootEl.closeStart) return '';
-  const parts: string[] = [];
-  let cursor = rootEl.openEnd;
+  const kept: Array<{ name: string; xml: string }> = [];
   for (const child of elements) {
     if (child.parent !== root) continue;
-    parts.push(pPrXml.slice(cursor, child.start));
-    cursor = child.end;
     if (STRIPPED_BODY_PPR_TAGS.has(child.name)) continue;
     const tag = pPrXml.slice(child.start, child.openEnd);
     const valMatch = /\bw:val\s*=\s*(["'])([\s\S]*?)\1/.exec(tag);
@@ -228,15 +238,74 @@ export function sanitizeInsertedBodyParagraphPr(pPrXml: string): string {
       continue;
     }
     if (child.name === 'w:jc' && val !== undefined && /^(?:center|right)$/i.test(val)) {
-      parts.push('<w:jc w:val="left"/>');
+      kept.push({ name: 'w:jc', xml: '<w:jc w:val="left"/>' });
       continue;
     }
-    parts.push(pPrXml.slice(child.start, child.end));
+    kept.push({ name: child.name, xml: pPrXml.slice(child.start, child.end) });
   }
-  parts.push(pPrXml.slice(cursor, rootEl.closeStart));
-  const inner = parts.join('');
+  if (kept.length === 0) return '';
+  const hasSpacing = kept.some(item => item.name === 'w:spacing');
+  const finalNodes = hasSpacing ? kept.filter(item => item.name !== 'w:snapToGrid') : kept;
+  if (hasSpacing) {
+    const insertAt = finalNodes.findIndex(item => (PPR_CHILD_ORDER.get(item.name) ?? 99) >= 20);
+    const snapNode = { name: 'w:snapToGrid', xml: '<w:snapToGrid w:val="0"/>' };
+    if (insertAt < 0) finalNodes.push(snapNode);
+    else finalNodes.splice(insertAt, 0, snapNode);
+  }
+  const inner = finalNodes.map(item => item.xml).join('');
   if (!inner.trim()) return '';
   return pPrXml.slice(rootEl.start, rootEl.openEnd) + inner + pPrXml.slice(rootEl.closeStart, rootEl.end);
+}
+
+function injectPageBreakBeforeIntoParagraph(paragraphXml: string): string {
+  const elements = xmlElements(paragraphXml);
+  const p = elements.findIndex(el => el.name === 'w:p' && el.parent === null);
+  if (p < 0) return paragraphXml;
+  const pEl = elements[p];
+  if (pEl.openEnd === pEl.end) {
+    return `${paragraphXml.slice(0, pEl.end - 2)}><w:pPr><w:pageBreakBefore/></w:pPr></w:p>`;
+  }
+  const pPrIdx = elements.findIndex(el => el.parent === p && el.name === 'w:pPr');
+  if (pPrIdx < 0) {
+    return `${paragraphXml.slice(0, pEl.openEnd)}<w:pPr><w:pageBreakBefore/></w:pPr>${paragraphXml.slice(pEl.openEnd)}`;
+  }
+  const pPrEl = elements[pPrIdx];
+  if (pPrEl.openEnd === pPrEl.end) {
+    return `${paragraphXml.slice(0, pPrEl.start)}<w:pPr><w:pageBreakBefore/></w:pPr>${paragraphXml.slice(pPrEl.end)}`;
+  }
+  const existing = elements.filter(el => el.parent === pPrIdx && el.name === 'w:pageBreakBefore');
+  if (existing.length > 0) {
+    const val = /\bw:val\s*=\s*(["'])([\s\S]*?)\1/.exec(paragraphXml.slice(existing[0].start, existing[0].openEnd))?.[2];
+    if (val === undefined || !/^(?:0|false|off)$/i.test(val)) return paragraphXml;
+    return `${paragraphXml.slice(0, existing[0].start)}<w:pageBreakBefore/>${paragraphXml.slice(existing[0].end)}`;
+  }
+  const nextChild = elements.find(
+    el => el.parent === pPrIdx && (PPR_CHILD_ORDER.get(el.name) ?? 99) > 3,
+  );
+  const insertAt = nextChild ? nextChild.start : pPrEl.closeStart;
+  return `${paragraphXml.slice(0, insertAt)}<w:pageBreakBefore/>${paragraphXml.slice(insertAt)}`;
+}
+
+/** Inject `<w:pageBreakBefore/>` on the first paragraph (or first cell paragraph if table-first) of a fragment. */
+export function injectPageBreakBefore(fragmentXml: string): string {
+  if (!fragmentXml || !fragmentXml.trim()) return fragmentXml;
+  const elements = xmlElements(fragmentXml);
+  const firstIdx = elements.findIndex(el => el.parent === null && (el.name === 'w:p' || el.name === 'w:tbl'));
+  if (firstIdx < 0) return fragmentXml;
+  const first = elements[firstIdx];
+  if (first.name === 'w:p') {
+    const updated = injectPageBreakBeforeIntoParagraph(fragmentXml.slice(first.start, first.end));
+    return fragmentXml.slice(0, first.start) + updated + fragmentXml.slice(first.end);
+  }
+  const trIdx = elements.findIndex(el => el.parent === firstIdx && el.name === 'w:tr');
+  const tcIdx = trIdx >= 0 ? elements.findIndex(el => el.parent === trIdx && el.name === 'w:tc') : -1;
+  const cellPIdx = tcIdx >= 0 ? elements.findIndex(el => el.parent === tcIdx && el.name === 'w:p') : -1;
+  if (cellPIdx < 0) {
+    return `${fragmentXml.slice(0, first.start)}<w:p><w:pPr><w:pageBreakBefore/></w:pPr></w:p>${fragmentXml.slice(first.start)}`;
+  }
+  const cellP = elements[cellPIdx];
+  const updated = injectPageBreakBeforeIntoParagraph(fragmentXml.slice(cellP.start, cellP.end));
+  return fragmentXml.slice(0, cellP.start) + updated + fragmentXml.slice(cellP.end);
 }
 
 export function extractFirstRunPr(xml: string): string {

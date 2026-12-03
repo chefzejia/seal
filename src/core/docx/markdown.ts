@@ -1,4 +1,5 @@
-import { marked, type Token, type Tokens, type TokensList } from 'marked';
+import type { Token, Tokens, TokensList } from 'marked';
+import { createCjkMarked } from './cjk-markdown.js';
 import { assertXmlCharacters, escapeXml, injectHighlightYellow, xmlElements } from './xml.js';
 import { captionedCellImage, startCellBlocks, terminateCellBlocks } from './image-insert.js';
 import { layoutBox } from './layout.js';
@@ -12,14 +13,16 @@ import {
   type TypographySpec,
 } from './typography.js';
 
+const docxMarked = createCjkMarked();
+
 type InlineFlags = { bold?: boolean; italic?: boolean };
 
 export interface MarkdownImageRef { href: string; placeholder: string; }
 
 /** Parse images as Markdown tokens, so code blocks and literal punctuation are not mistaken for references. */
 export function markdownImageTokens(markdown: string): { tokens: TokensList; images: MarkdownImageRef[] } {
-  const tokens = marked.lexer(markdown), images: MarkdownImageRef[] = [];
-  marked.walkTokens(tokens, token => {
+  const tokens = docxMarked.lexer(markdown), images: MarkdownImageRef[] = [];
+  docxMarked.walkTokens(tokens, token => {
     if (token.type !== 'image') return;
     const image = token as Tokens.Image;
     let placeholder = `SEAL_MD_IMAGE_${images.length}_END`;
@@ -148,20 +151,27 @@ export function markdownBlocks(markdown: string, options: { paragraphProperties?
         const properties = buildParagraphPrXml(headingSpec, {
           pStyle: style,
           outlineLvl: style ? undefined : outlineLvl,
-          defaultKeepNext: !style,
+          defaultKeepNext: true,
         });
         return paragraph(
           runs(heading.tokens, { bold: !style && headingSpec.bold === undefined ? true : undefined }, headingSpec),
           properties,
         );
       }
-      const properties = style
-        ? `<w:pPr><w:pStyle w:val="${escapeXml(style)}"/></w:pPr>`
-        : `<w:pPr><w:keepNext/><w:outlineLvl w:val="${outlineLvl}"/></w:pPr>`;
-      return paragraph(runs(heading.tokens, { bold: !style }), properties);
+      if (style) {
+        return paragraph(runs(heading.tokens, {}), `<w:pPr><w:pStyle w:val="${escapeXml(style)}"/><w:keepNext/></w:pPr>`);
+      }
+      const fallbackFontPt = heading.depth === 1 ? 16 : heading.depth === 2 ? 14 : heading.depth === 3 ? 13 : 12;
+      const fallbackRunSpec: TypographyRunSpec = {
+        ...(bodyFontFallback ?? {}),
+        bold: true,
+        fontSizePt: fallbackFontPt,
+      };
+      const properties = `<w:pPr><w:keepNext/><w:snapToGrid w:val="0"/><w:spacing w:before="160" w:after="80" w:line="280" w:lineRule="auto"/><w:jc w:val="left"/><w:outlineLvl w:val="${outlineLvl}"/></w:pPr>`;
+      return paragraph(runs(heading.tokens, { bold: true }, fallbackRunSpec), properties);
     }
     if (token.type === 'paragraph' || token.type === 'text') {
-      const inline = 'tokens' in token && Array.isArray(token.tokens) ? token.tokens : marked.lexer(token.raw)[0]?.type === 'paragraph' ? (marked.lexer(token.raw)[0] as Tokens.Paragraph).tokens : [];
+      const inline = 'tokens' in token && Array.isArray(token.tokens) ? token.tokens : docxMarked.lexer(token.raw)[0]?.type === 'paragraph' ? (docxMarked.lexer(token.raw)[0] as Tokens.Paragraph).tokens : [];
       return paragraph(runs(inline, {}, bodyRunSpec), bodyPPr);
     }
     if (token.type === 'list') return (token as Tokens.List).items.map((item, index) => {
@@ -212,7 +222,7 @@ export function markdownBlocks(markdown: string, options: { paragraphProperties?
     if (token.type === 'hr') return paragraph(`<w:r>${buildRunPrXml(bodyRunSpec)}<w:t>---</w:t></w:r>`, bodyPPr);
     throw new Error(`不支持的 Markdown 内容：${token.type}`);
   }).join('');
-  let xml = render(options.tokens ?? marked.lexer(markdown));
+  let xml = render(options.tokens ?? docxMarked.lexer(markdown));
   if (options.yellow) {
     const elements = xmlElements(xml);
     const replacements = elements.flatMap((element, index) => {

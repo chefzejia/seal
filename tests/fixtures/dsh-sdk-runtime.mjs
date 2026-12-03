@@ -642,23 +642,26 @@ try {
     const pendingImage = await kb.save(created.vaultId, { action: 'create', kind: 'record', fields: { type: '其他', title: '待核对图片', holder: 'SDK 本企业', validUntil: '长期' }, body: '' });
     await kb.save(created.vaultId, { action: 'attach_file', kind: 'record', id: pendingImage.id, file: { fileName: '未核实图片.png', bytes: fs.readFileSync(path.join(config.readonlyFixtures, 'evidence-2x1.png')) } });
     const pendingImageRef = `kb:${pendingImage.id}/${(await kb.get(created.vaultId, 'record', pendingImage.id)).fields.files[0]}`;
-    for (const [draft, op, label, count] of [
-      ['行内待核册', { op: 'insert', at: 't:0', position: 'after', markdown: `图前文字 ![待核](<${pendingImageRef}>) 图后文字` }, '（图片待核对1）', 1],
-      ['单图待核册', { op: 'insert_image', at: 't:0', image: pendingImageRef }, '（图片待核对）', 1],
+    for (const [draft, op, count] of [
+      ['行内待核册', { op: 'insert', at: 't:0', position: 'after', markdown: `图前文字 ![待核](<${pendingImageRef}>) 图后文字` }, 1],
+      ['单图待核册', { op: 'insert_image', at: 't:0', image: pendingImageRef }, 1],
     ]) {
       await success('seal_doc_extract', { project: factProject, tender: 'tender/1.docx', draft, ranges: [{ from: 'p:1', to: 't:0' }] });
       await success('seal_doc_edit', { project: factProject, draft, ops: [op] });
       const checked = await success('seal_check', { project: factProject, draft });
       assert.equal(checked.results.C04.length, count);
-      const imagePending = checked.results.C04.find(item => item.value === label + '\n');
-      assert.equal(imagePending?.originalHighlights.length, label.length + 1);
+      const imagePending = checked.results.C04.find(item => /^图片证据（/.test(item.value ?? ''));
+      assert.ok(imagePending, `expected C04 media entry for ${draft}`);
+      assert.equal(imagePending.originalHighlights.length, 0);
       assert.equal(checked.results.C05.filter(item => item.reason === '事实引用内容已变化').length, 0);
       assert.ok(checked.results.C05.some(item => item.id === imagePending?.id && /未核实/.test(item.reason ?? '')));
       assert.deepEqual(checked.results.C10, []);
       const pendingXml = execFileSync('unzip', ['-p', path.join(factProject, 'draft', `${draft}.docx`), 'word/document.xml'], { encoding: 'utf8' });
+      assert.doesNotMatch(pendingXml, /（图片待核对/);
       const scopes = sealRanges(pendingXml);
       assert.equal(scopes.length, count);
       const imageScope = scopes.find(scope => scope.name === `_Seal_P_${imagePending.id}`);
+      assert.equal(imageScope?.text, '');
       assert.match(pendingXml.slice(imageScope.startXml, imageScope.endXml), /<w:drawing\b/);
     }
 

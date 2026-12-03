@@ -55,13 +55,13 @@ test('missing heading styles emit bold + outlineLvl, remain yellow-compatible, a
   const result = markdownBlocks('# 一级章\n\n## 二级节\n\n###### 六级条\n\n| 表头 |\n| --- |\n| 单元格 |');
   assert.deepEqual(result.missingHeadings, [1, 2, 6]);
   assert.deepEqual(directChildNames(result.xml, 'w:pPr').slice(0, 3), [
-    ['w:keepNext', 'w:outlineLvl'],
-    ['w:keepNext', 'w:outlineLvl'],
-    ['w:keepNext', 'w:outlineLvl'],
+    ['w:keepNext', 'w:snapToGrid', 'w:spacing', 'w:jc', 'w:outlineLvl'],
+    ['w:keepNext', 'w:snapToGrid', 'w:spacing', 'w:jc', 'w:outlineLvl'],
+    ['w:keepNext', 'w:snapToGrid', 'w:spacing', 'w:jc', 'w:outlineLvl'],
   ]);
-  const headingParas = [...result.xml.matchAll(/<w:p><w:pPr><w:keepNext\/><w:outlineLvl[^>]*\/><\/w:pPr>[\s\S]*?<\/w:p>/g)].map(m => m[0]);
+  const headingParas = [...result.xml.matchAll(/<w:p><w:pPr><w:keepNext\/><w:snapToGrid w:val="0"\/><w:spacing[^>]*\/><w:jc w:val="left"\/><w:outlineLvl[^>]*\/><\/w:pPr>[\s\S]*?<\/w:p>/g)].map(m => m[0]);
   assert.equal(headingParas.length, 3);
-  for (const headingPara of headingParas) assert.match(headingPara, /<w:rPr><w:b\/><\/w:rPr>/);
+  for (const headingPara of headingParas) assert.match(headingPara, /<w:rPr><w:b\/><w:bCs\/><w:sz w:val="(?:32|28|24)"\/><w:szCs w:val="(?:32|28|24)"\/><\/w:rPr>/);
   assert.match(result.xml, /<w:outlineLvl w:val="0"\/>/);
   assert.match(result.xml, /<w:outlineLvl w:val="1"\/>/);
   assert.match(result.xml, /<w:outlineLvl w:val="5"\/>/);

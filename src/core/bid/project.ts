@@ -64,7 +64,7 @@ export interface ProjectLedger {
 }
 
 export interface FactFill { id: string; draft: string; operation: string; reference: string; sources?: FactSource[]; resolvedValue: string; verified: boolean; sealKind?: 'fact' | 'pending'; thirdPartyHolder?: string; status?: 'active' | 'removed'; }
-export type PendingRecord = { id: string; draft: string; category: PendingCategory; note: string; reasons: PendingReason[]; status: 'open' | 'confirmed' | 'removed'; originalHighlights: Array<string | null>; confirmation?: unknown };
+export type PendingRecord = { id: string; draft: string; category: PendingCategory; note: string; reasons: PendingReason[]; status: 'open' | 'confirmed' | 'removed'; originalHighlights: Array<string | null>; media?: boolean; confirmation?: unknown };
 export type BidLedger = ProjectLedger;
 
 function validDate(date: string): boolean {

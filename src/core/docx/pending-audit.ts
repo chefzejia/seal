@@ -58,7 +58,11 @@ function currentVisibleRunProperties(xml: string): string[] {
   return result;
 }
 
-export function auditSealPending(documentXml: string, names: readonly string[]): Array<{ id: string; reason: string }> {
+export function auditSealPending(
+  documentXml: string,
+  names: readonly string[],
+  mediaIds: ReadonlySet<string> = new Set(),
+): Array<{ id: string; reason: string }> {
   let ranges: ReturnType<typeof sealRanges>;
   try {
     ranges = sealRanges(documentXml);
@@ -73,6 +77,13 @@ export function auditSealPending(documentXml: string, names: readonly string[]):
     const range = rangeByName.get(id);
     if (!range) {
       issues.push({ id, reason: '待定范围缺失' });
+      continue;
+    }
+    if (mediaIds.has(id) && !/<w:(?:drawing|pict|object)\b/.test(documentXml.slice(range.startXml, range.endXml))) {
+      issues.push({ id, reason: '待定图片范围缺少图片对象' });
+      continue;
+    }
+    if (range.text.trim().length === 0) {
       continue;
     }
     visibleProperties ??= currentVisibleRunProperties(documentXml);

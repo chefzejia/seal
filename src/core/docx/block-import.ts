@@ -1,11 +1,11 @@
 import { isCellEdgeBlock } from './addresses.js';
-import { addContentTypeDefault, addContentTypeOverride, appendXmlChild, pendingImageLabel, startCellBlocks, terminateCellBlocks } from './image-insert.js';
+import { addContentTypeDefault, addContentTypeOverride, appendXmlChild, startCellBlocks, terminateCellBlocks } from './image-insert.js';
 import { styleChain, wordStyles, xmlAttributes } from './outline.js';
 import { resolveRelationshipTarget, validatePackageStructure } from './package-structure.js';
 import { collectBookmarkNames, removeOrphanMarkers, renameSealBookmarksInFragment } from './range-extraction.js';
 import { remapCopiedIdentities, reserveCopiedIdentities, type RowIdentities } from './row-copies.js';
 import { editableText } from './visible-surgery.js';
-import { elementChildren, escapeXml, parseDocumentBody, unescapeXml, xmlElements, type TopLevelBlock, type XmlElement } from './xml.js';
+import { elementChildren, escapeXml, injectPageBreakBefore, parseDocumentBody, unescapeXml, xmlElements, type TopLevelBlock, type XmlElement } from './xml.js';
 import { sha256Hex, validateImageBytes } from './zip.js';
 
 const decoder = new TextDecoder('utf-8', { fatal: true });
@@ -281,10 +281,15 @@ async function resolveBlockSlice(sourceDocx: Uint8Array, range: { from: string; 
 export async function previewDocxBlockKinds(
   sourceDocx: Uint8Array,
   range: { from: string; to: string },
-  edge?: { beforeFirst?: boolean; afterLast?: boolean },
+  edge?: { beforeFirst?: boolean; afterLast?: boolean; pageBreakBefore?: boolean },
 ): Promise<TopLevelBlock[]> {
   const { selectedBlocks } = await resolveBlockSlice(sourceDocx, range);
   let previewXml = selectedBlocks.map(block => (block.kind === 'table' ? '<w:tbl/>' : '<w:p/>')).join('');
+  if (edge?.pageBreakBefore && selectedBlocks[0]?.kind === 'table') {
+    const injected = injectPageBreakBefore(selectedBlocks[0].xml);
+    const firstKind = parseDocumentBody(`<w:document><w:body>${injected}</w:body></w:document>`).blocks[0]?.kind;
+    if (firstKind === 'paragraph') previewXml = `<w:p/>${previewXml}`;
+  }
   if (edge?.afterLast) previewXml = terminateCellBlocks(previewXml);
   if (edge?.beforeFirst) previewXml = startCellBlocks(previewXml);
   return parseDocumentBody(`<w:document><w:body>${previewXml}</w:body></w:document>`).blocks;
@@ -910,33 +915,6 @@ function injectImplicitBlockStyles(
   return edits.sort((a, b) => b.start - a.start).reduce((acc, edit) => acc.slice(0, edit.start) + edit.text + acc.slice(edit.end), xml);
 }
 
-function injectPendingLabelsForImages(xml: string): string {
-  const elements = xmlElements(xml);
-  const children = elementChildren(elements);
-  const insertions: Array<{ pos: number; labelIdx: number }> = [];
-  let pendingImgIdx = 0;
-  for (let idx = 0; idx < elements.length; idx++) {
-    const el = elements[idx];
-    if (el.name !== 'w:p' || el.openEnd === el.end) continue;
-    const pXml = xml.slice(el.start, el.end);
-    const hasDrawing = elements.some(node => node.start > el.start && node.end <= el.end && node.name === 'w:drawing');
-    if (!hasDrawing) continue;
-    if (editableText(pXml).trim().length > 0) continue;
-    const pPrIdx = children[idx].find(childIdx => elements[childIdx].name === 'w:pPr');
-    const pos = pPrIdx !== undefined ? elements[pPrIdx].end : el.openEnd;
-    insertions.push({ pos, labelIdx: pendingImgIdx++ });
-  }
-  return insertions
-    .sort((a, b) => b.pos - a.pos)
-    .reduce(
-      (acc, ins) =>
-        acc.slice(0, ins.pos) +
-        `<w:r><w:t xml:space="preserve">${escapeXml(pendingImageLabel(ins.labelIdx))}</w:t></w:r>` +
-        acc.slice(ins.pos),
-      xml,
-    );
-}
-
 interface FieldToken {
   start: number;
   end: number;
@@ -1469,6 +1447,7 @@ export async function importDocxBlocks(options: {
   position: 'before' | 'after';
   sourceDocx: Uint8Array;
   sourceRange: { from: string; to: string };
+  pageBreakBefore?: boolean;
   pendingImages?: boolean;
   copySeal?: { name: string; id: number };
 }): Promise<{ compiledXml: string; mediaHashes: string[]; importedBlockCount: number }> {
@@ -1866,14 +1845,14 @@ export async function importDocxBlocks(options: {
   }
   sliceXml = rewriteFieldBookmarkRefs(sliceXml, bookmarkRenameByLower, styleRenameByLower);
 
-  if (options.pendingImages) {
-    sliceXml = injectPendingLabelsForImages(sliceXml);
-  }
-
   // Inject missing namespace declarations onto each imported top-level block for standalone XML validity.
   const blockNodes = parseDocumentBody(`<w:document><w:body>${sliceXml}</w:body></w:document>`).blocks;
   const injectedBlocks = blockNodes.map(block => injectMissingXmlnsOnRoot(block.xml, targetDocRootNs, sourceDocRootNs));
   sliceXml = injectedBlocks.join('');
+
+  if (options.pageBreakBefore) {
+    sliceXml = injectPageBreakBefore(sliceXml);
+  }
 
   if (options.position === 'after' && isCellEdgeBlock(options.targetDocumentXml, options.at, 'last')) {
     sliceXml = terminateCellBlocks(sliceXml);

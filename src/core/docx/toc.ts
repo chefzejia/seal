@@ -5,11 +5,13 @@ import { sealRanges } from './seal-ranges.js';
 import { paragraphText } from './visible-text.js';
 import { escapeXml, parseDocumentBody, unescapeXml, xmlElements } from './xml.js';
 
+export type TocMaxLevel = 1 | 2 | 3 | 4 | 5 | 6;
+
 export interface InsertTocEdit {
   op: 'insert_toc';
   at: string;
   position: 'before' | 'after';
-  maxLevel?: 1 | 2 | 3;
+  maxLevel?: TocMaxLevel;
 }
 
 export interface TocHeading {
@@ -102,16 +104,24 @@ function paragraphHeadingLevel(paragraphXml: string, styles: WordStyles): number
 export function validateInsertTocEdit(
   documentXml: string,
   edit: { at?: unknown; position?: unknown; maxLevel?: unknown; pending?: unknown; thirdPartyHolder?: unknown },
-): { at: string; position: 'before' | 'after'; maxLevel: 1 | 2 | 3 } {
+): { at: string; position: 'before' | 'after'; maxLevel?: TocMaxLevel } {
   if (edit.pending !== undefined || edit.thirdPartyHolder !== undefined) {
     throw new Error('insert_toc 不支持 pending 或 thirdPartyHolder');
   }
   if (edit.position !== 'before' && edit.position !== 'after') {
     throw new Error('insert_toc 的 position 必须为 before 或 after');
   }
-  const maxLevel = edit.maxLevel === undefined ? 3 : edit.maxLevel;
-  if (typeof maxLevel !== 'number' || !Number.isInteger(maxLevel) || (maxLevel !== 1 && maxLevel !== 2 && maxLevel !== 3)) {
-    throw new Error('insert_toc 的 maxLevel 必须为 1、2 或 3');
+  let maxLevel: TocMaxLevel | undefined;
+  if (edit.maxLevel !== undefined) {
+    if (
+      typeof edit.maxLevel !== 'number' ||
+      !Number.isInteger(edit.maxLevel) ||
+      edit.maxLevel < 1 ||
+      edit.maxLevel > 6
+    ) {
+      throw new Error('insert_toc 的 maxLevel 必须为 1 至 6 的整数');
+    }
+    maxLevel = edit.maxLevel as TocMaxLevel;
   }
   if (typeof edit.at !== 'string' || !/^(?:p|t):(?:0|[1-9]\d*)$/.test(edit.at)) {
     throw new Error('insert_toc 仅支持正文顶层段落或表格地址（p:N 或 t:N）');
@@ -120,7 +130,7 @@ export function validateInsertTocEdit(
   if (resolved.kind !== 'paragraph' && resolved.kind !== 'table') {
     throw new Error('insert_toc 仅支持正文顶层段落或表格地址（p:N 或 t:N）');
   }
-  return { at: edit.at, position: edit.position, maxLevel };
+  return { at: edit.at, position: edit.position, ...(maxLevel !== undefined ? { maxLevel } : {}) };
 }
 
 /** Find top-level TOC field spans across body blocks, respecting nested PAGEREF fields. */
@@ -468,7 +478,7 @@ export function findAdjacentTocField(
   stylesXml: string,
   at: string,
   position: 'before' | 'after',
-  maxLevel: 1 | 2 | 3 = 3,
+  maxLevel: TocMaxLevel = 6,
 ): TocFieldSpan | undefined {
   const { blocks } = parseDocumentBody(documentXml);
   const targetMatch = /^([pt]):(\d+)$/.exec(at);
@@ -551,7 +561,7 @@ export function applyInsertToc(
     stylesXml,
     validated.at,
     validated.position,
-    validated.maxLevel,
+    validated.maxLevel ?? 6,
   );
 
   let preservedPrefixPara = '';
@@ -636,15 +646,15 @@ export function applyInsertToc(
       ? anchorBlockIdx
       : anchorBlockIdx + 1;
 
-  const rawHeadings: Array<{ blockIndex: number; pIndex: number; level: number; title: string; beforeToc: boolean }> = [];
+  const candidateHeadings: Array<{ blockIndex: number; pIndex: number; level: number; title: string; beforeToc: boolean }> = [];
   for (let bIdx = 0; bIdx < blocks.length; bIdx++) {
     const block = blocks[bIdx];
     if (block.kind !== 'paragraph' || excludedBlocks.has(bIdx)) continue;
     const level = paragraphHeadingLevel(block.xml, styles);
-    if (level < 1 || level > validated.maxLevel) continue;
+    if (level < 1 || level > 6) continue;
     const title = paragraphText(block.xml).replace(/[\r\n\t]+/g, ' ').trim();
     if (!title) continue;
-    rawHeadings.push({
+    candidateHeadings.push({
       blockIndex: bIdx,
       pIndex: block.index,
       level,
@@ -653,8 +663,18 @@ export function applyInsertToc(
     });
   }
 
+  const effectiveMaxLevel: TocMaxLevel = validated.maxLevel ?? (
+    candidateHeadings.length > 0
+      ? (() => {
+          const docMinLevel = Math.min(...candidateHeadings.map(item => item.level));
+          return (docMinLevel <= 1 ? 3 : Math.min(6, docMinLevel + 2)) as TocMaxLevel;
+        })()
+      : 3
+  );
+  const rawHeadings = candidateHeadings.filter(item => item.level <= effectiveMaxLevel);
+
   if (rawHeadings.length === 0) {
-    throw new Error(`文档中没有可生成目录的 1–${validated.maxLevel} 级标题`);
+    throw new Error(`文档中没有可生成目录的 1–${effectiveMaxLevel} 级标题`);
   }
 
   const allElements = xmlElements(documentXml);
@@ -768,7 +788,7 @@ export function applyInsertToc(
     const pPr = `<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="${tabPos}"/></w:tabs><w:spacing w:before="20" w:after="20" w:line="280" w:lineRule="auto"/><w:ind w:left="${indent}"/><w:jc w:val="left"/><w:outlineLvl w:val="9"/>${attachSectPr}</w:pPr>`;
     const outerBegin =
       idx === 0
-        ? `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-${validated.maxLevel}" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>`
+        ? `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-${effectiveMaxLevel}" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>`
         : '';
     const outerEnd = idx === entries.length - 1 ? `<w:r><w:fldChar w:fldCharType="end"/></w:r>` : '';
     const hyperlink =
