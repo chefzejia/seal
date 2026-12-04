@@ -5,7 +5,11 @@ import { validateImageBytes } from './zip.js';
 export interface ImageIssue { part: string; reason: string }
 
 /** Check image parts one at a time so decoded pixel buffers are not retained. */
-export async function validatePackageImages(entries: ReadonlyMap<string, Uint8Array>, host: Pick<HostPort, 'validateImage'> = {}): Promise<ImageIssue[]> {
+export async function validatePackageImages(
+  entries: ReadonlyMap<string, Uint8Array>,
+  host: Pick<HostPort, 'validateImage'> = {},
+  onlyParts?: ReadonlySet<string>,
+): Promise<ImageIssue[]> {
   const defaults = new Map<string, string>(), overrides = new Map<string, string>();
   const parser = new SaxesParser();
   parser.on('opentag', tag => {
@@ -17,6 +21,7 @@ export async function validatePackageImages(entries: ReadonlyMap<string, Uint8Ar
   parser.write(new TextDecoder('utf-8', { fatal: true }).decode(entries.get('[Content_Types].xml')!)).close();
   const issues: ImageIssue[] = [];
   for (const [part, bytes] of entries) {
+    if (onlyParts && !onlyParts.has(part)) continue;
     const extension = part.slice(part.lastIndexOf('.') + 1).toLowerCase();
     const mime = overrides.get(part) ?? defaults.get(extension);
     if (!mime?.startsWith('image/')) continue;

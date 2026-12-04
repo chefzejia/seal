@@ -65,6 +65,7 @@ import {
   type FactSource,
 } from "../core/bid/facts.js";
 import { readableParagraphs } from "../core/docx/read-document.js";
+import { validatePackageImages } from "../core/docx/package-images.js";
 import { validatePackageStructure } from "../core/docx/package-structure.js";
 import type { KbEntry, KbPolicy } from "../core/kb/types.js";
 import {
@@ -2485,6 +2486,21 @@ async function diagnoseEditFailure(input: {
     reason,
     typography,
   } = input;
+  let prevalidatedOldParts: ReadonlyMap<string, Uint8Array> | undefined;
+  try {
+    prevalidatedOldParts = await validatePackageStructure(old);
+  } catch {
+    prevalidatedOldParts = undefined;
+  }
+  let assumePrevalidatedImagesValid = false;
+  if (prevalidatedOldParts && operations.length > 1) {
+    try {
+      const oldImageIssues = await validatePackageImages(prevalidatedOldParts, host);
+      assumePrevalidatedImagesValid = oldImageIssues.length === 0;
+    } catch {
+      assumePrevalidatedImagesValid = false;
+    }
+  }
   let cachedXml: string | null | undefined;
   let cachedHintBlocks: ReturnType<typeof bodyHintBlocks> | undefined;
   const readCurrentBlock = async (at: string | undefined) => {
@@ -2492,10 +2508,11 @@ async function diagnoseEditFailure(input: {
     try {
       if (cachedXml === undefined) {
         try {
-          const parts = await validatePackageStructure(old);
-          cachedXml = new TextDecoder("utf-8", { fatal: true }).decode(
-            parts.get("word/document.xml")!,
-          );
+          cachedXml = prevalidatedOldParts
+            ? new TextDecoder("utf-8", { fatal: true }).decode(
+                prevalidatedOldParts.get("word/document.xml")!,
+              )
+            : null;
         } catch {
           cachedXml = null;
         }
@@ -2597,7 +2614,7 @@ async function diagnoseEditFailure(input: {
         name,
         old,
         base,
-        ...(hasNewImage ? { host } : {}),
+        ...(hasNewImage || !assumePrevalidatedImagesValid ? { host } : {}),
         ledger: structuredClone(ledger),
         operations: [operation],
         images,
@@ -2605,6 +2622,9 @@ async function diagnoseEditFailure(input: {
         kbCopies,
         facts,
         ...(typography ? { typography } : {}),
+        ...(prevalidatedOldParts ? { prevalidatedOldParts } : {}),
+        dryRun: true,
+        assumePrevalidatedImagesValid,
       });
       results.push({
         index,

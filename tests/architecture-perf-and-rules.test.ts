@@ -2,7 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs/promises";
 import path from "node:path";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import sharp from "sharp";
 import { compareBodyXml } from "../src/core/docx/compare.js";
 import { checkDraft } from "../src/core/bid/check.js";
@@ -12,7 +12,11 @@ import { confirmPending } from "../src/core/bid/human-review.js";
 import { sealLedger } from "../src/core/bid/ledger-integrity.js";
 import type { BidLedger } from "../src/core/bid/project.js";
 import type { OutlineDocument } from "../src/core/bid/outline-types.js";
-import { editTextDocument } from "../src/core/docx/text-document.js";
+import {
+  editTextDocument,
+  editTextDocumentWithMeta,
+} from "../src/core/docx/text-document.js";
+import { validatePackageStructure } from "../src/core/docx/package-structure.js";
 import { readZip, sha256Hex, writeZip } from "../src/core/docx/zip.js";
 import { KnowledgeBase } from "../src/core/kb/index.js";
 import { NodeHostPort } from "../src/shells/node-host.js";
@@ -613,4 +617,307 @@ test("Batch 3 (B4 & B5): TOC adds positive right indent margin and KB handles co
   assert.equal(byId.get(auditReport.id)?.validity, "not_applicable");
   assert.equal(byId.get(certNoExpiry.id)?.validity, "unknown");
   assert.ok(report.issues.some((i) => i.id === certNoExpiry.id && i.code === "validity_unknown"));
+});
+
+test("Rollback dryRun matches full editBidDraft diagnostics 1:1 and skips LibreOffice TOC pagination", async () => {
+  const baseBytes = await makeMinimalDocx(
+    '<w:p><w:r><w:t xml:space="preserve">目录占位</w:t></w:r></w:p>' +
+      '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>第一章 总则</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t xml:space="preserve">报价：____元，工期：____天</w:t></w:r></w:p>',
+  );
+  const prevalidatedOldParts = await validatePackageStructure(baseBytes);
+  const baseHash = sha256Hex(baseBytes);
+  const makeLedger = (): BidLedger => ({
+    format: "seal-ledger-1",
+    tenders: {},
+    bases: { 商务分册: baseHash },
+    drafts: { 商务分册: baseHash },
+    fills: [],
+    pending: [],
+    dismissals: [],
+    acceptedChanges: [],
+    requirements: [],
+  });
+  const goodPng = new Uint8Array(
+    await sharp({
+      create: { width: 8, height: 8, channels: 4, background: { r: 10, g: 120, b: 200, alpha: 1 } },
+    })
+      .png()
+      .toBuffer(),
+  );
+  const badPng = new TextEncoder().encode("not-a-valid-png");
+  const nodeHost = new NodeHostPort();
+  let tocCalls = 0;
+  const host = {
+    validateImage: (bytes: Uint8Array, mime: string) => nodeHost.validateImage(bytes, mime),
+    extractDocxPageTexts: async () => {
+      tocCalls++;
+      return ["目录占位", "第一章 总则\n报价"];
+    },
+  };
+
+  const cases: Array<{
+    label: string;
+    ops: Parameters<typeof editBidDraft>[0]["operations"];
+    images?: Map<Parameters<typeof editBidDraft>[0]["operations"][number], Uint8Array>;
+  }> = [
+    { label: "valid replace", ops: [{ op: "replace", at: "p:2", blank: 0, value: "100" }] },
+    {
+      label: "valid mark_pending pass2",
+      ops: [{ op: "mark_pending", at: "p:2", blank: 0, pending: { category: "报价", note: "待定报价" } }],
+    },
+    { label: "valid insert_toc", ops: [{ op: "insert_toc", at: "p:0", position: "after" }] },
+    { label: "valid image", ops: [{ op: "insert_image", at: "p:2", image: "img-good" }], images: new Map() },
+    { label: "invalid blank", ops: [{ op: "replace", at: "p:2", blank: 9, value: "x" }] },
+    { label: "invalid address", ops: [{ op: "replace", at: "p:99", find: "x", value: "y" }] },
+    {
+      label: "overlap conflict",
+      ops: [
+        { op: "replace", at: "p:2", blank: 0, value: "100" },
+        { op: "replace", at: "p:2", blank: 0, value: "200" },
+      ],
+    },
+    {
+      label: "corrupt image",
+      ops: [{ op: "insert_image", at: "p:2", image: "img-bad" }],
+      images: new Map(),
+    },
+  ];
+  cases[3].images!.set(cases[3].ops[0], goodPng);
+  cases[7].images!.set(cases[7].ops[0], badPng);
+
+  for (const c of cases) {
+    const runMode = async (dryRun: boolean) => {
+      try {
+        await editBidDraft({
+          name: "商务分册",
+          old: baseBytes,
+          base: baseBytes,
+          host,
+          ledger: makeLedger(),
+          operations: c.ops,
+          images: c.images ?? new Map(),
+          markdownImages: new Map(),
+          ...(dryRun ? { prevalidatedOldParts, dryRun: true, assumePrevalidatedImagesValid: true } : {}),
+        });
+        return { ok: true as const, error: "" };
+      } catch (err) {
+        return { ok: false as const, error: err instanceof Error ? err.message : String(err) };
+      }
+    };
+    const tocBeforeFull = tocCalls;
+    const fullRes = await runMode(false);
+    const tocAfterFull = tocCalls;
+    const dryRes = await runMode(true);
+    const tocAfterDry = tocCalls;
+    assert.deepEqual(dryRes, fullRes, `parity mismatch for ${c.label}`);
+    if (c.label === "valid insert_toc") {
+      assert.equal(tocAfterFull - tocBeforeFull, 1, "full run must paginate TOC");
+      assert.equal(tocAfterDry - tocAfterFull, 0, "dryRun must skip LibreOffice TOC call");
+    }
+  }
+
+  // Also test editTextDocumentWithMeta directly on prevalidatedParts with assumePrevalidatedImagesValid
+  const emptyEdit = await editTextDocumentWithMeta(
+    baseBytes,
+    [{ op: "replace", at: "p:2", blank: 0, value: "50" }],
+    host,
+    undefined,
+    undefined,
+    prevalidatedOldParts,
+    { dryRun: true, assumePrevalidatedImagesValid: true },
+  );
+  assert.equal(emptyEdit.bytes.length, 0);
+  assert.match(emptyEdit.documentXml, /50/);
+});
+
+test("Failed multi-op edit still detects corrupt pre-existing image in draft package", async (t) => {
+  await fs.mkdir(".tmp", { recursive: true });
+  const sandbox = await fs.mkdtemp(path.resolve(".tmp", `corrupt-pre-img-${randomUUID()}-`));
+  const prevSealHome = process.env.SEAL_HOME;
+  process.env.SEAL_HOME = path.join(sandbox, "seal-home");
+  t.after(async () => {
+    invalidateProjectSnapshotCache();
+    if (prevSealHome === undefined) delete process.env.SEAL_HOME;
+    else process.env.SEAL_HOME = prevSealHome;
+    await fs.rm(sandbox, { recursive: true, force: true });
+  });
+
+  const realHost = new NodeHostPort();
+  const validImgBytes = await sharp({
+    create: { width: 16, height: 16, channels: 4, background: { r: 30, g: 160, b: 90, alpha: 1 } },
+  })
+    .png()
+    .toBuffer();
+
+  const tenderFile = path.join(sandbox, "tender.docx");
+  await fs.writeFile(tenderFile, await workflowTemplate());
+  const projectRoot = path.join(sandbox, "proj");
+  await executeProjectCommand(realHost, {
+    action: "init",
+    root: projectRoot,
+    name: "预置损坏图片安全性测试",
+    deadline: "2028-02-29",
+    workflowMode: "direct",
+    tenders: [tenderFile],
+  });
+  await executeProjectCommand(realHost, {
+    action: "extract",
+    project: projectRoot,
+    tender: "tender/1.docx",
+    draft: "商务分册",
+    ranges: [{ from: "p:2", to: "p:4" }],
+  });
+  await fs.writeFile(path.join(projectRoot, "materials", "seal-badge.png"), validImgBytes);
+  await executeProjectCommand(realHost, {
+    action: "edit",
+    project: projectRoot,
+    draft: "商务分册",
+    ops: [{ op: "insert_image", at: "p:0", image: "materials/seal-badge.png", position: "after" }],
+  });
+
+  const faultHost = Object.create(realHost) as NodeHostPort;
+  faultHost.validateImage = async (bytes: Uint8Array, mime: string) => {
+    if (bytes.length === validImgBytes.length) {
+      throw new Error("Simulated corrupt pre-existing image frame");
+    }
+    return realHost.validateImage(bytes, mime);
+  };
+
+  let caught: Error | undefined;
+  try {
+    await executeProjectCommand(faultHost, {
+      action: "edit",
+      project: projectRoot,
+      draft: "商务分册",
+      ops: [
+        { op: "replace", at: "p:0", find: "________", value: "测试单位A" },
+        { op: "insert", at: "p:1", position: "after", markdown: "补充段落内容" },
+      ],
+    });
+  } catch (err) {
+    caught = err as Error;
+  }
+  assert.ok(caught, "failing batch with corrupt pre-existing image must reject");
+  const diag = JSON.parse(caught.message) as {
+    committed: boolean;
+    reason: string;
+    results: Array<{ status: string; suggestion: string }>;
+  };
+  assert.equal(diag.committed, false);
+  assert.match(diag.reason, /Simulated corrupt pre-existing image frame/);
+  assert.ok(
+    diag.results.every((r) => r.status === "rejected" && r.suggestion.includes("Simulated corrupt pre-existing image frame")),
+    "diagnoseEditFailure must not falsely mask pre-existing image corruption",
+  );
+});
+
+test("Batch rollback diagnostics stay fast (<5s) and atomic on large ~15 MB multi-image DOCX", async (t) => {
+  await fs.mkdir(".tmp", { recursive: true });
+  const sandbox = await fs.mkdtemp(path.resolve(".tmp", `rollback-perf-${randomUUID()}-`));
+  const prevSealHome = process.env.SEAL_HOME;
+  process.env.SEAL_HOME = path.join(sandbox, "seal-home");
+  t.after(async () => {
+    invalidateProjectSnapshotCache();
+    if (prevSealHome === undefined) delete process.env.SEAL_HOME;
+    else process.env.SEAL_HOME = prevSealHome;
+    await fs.rm(sandbox, { recursive: true, force: true });
+  });
+
+  const host = new NodeHostPort();
+  // Build a template with 25 editable paragraphs
+  const paras = Array.from({ length: 25 }, (_, i) =>
+    `<w:p><w:r><w:t xml:space="preserve">第${i + 1}项参数：________</w:t></w:r></w:p>`,
+  ).join("");
+  const tenderFile = path.join(sandbox, "tender-large.docx");
+  await fs.writeFile(tenderFile, await makeMinimalDocx(paras));
+  const projectRoot = path.join(sandbox, "proj");
+  await executeProjectCommand(host, {
+    action: "init",
+    root: projectRoot,
+    name: "大文件回滚性能测试",
+    deadline: "2028-02-29",
+    workflowMode: "direct",
+    tenders: [tenderFile],
+  });
+  await executeProjectCommand(host, {
+    action: "extract",
+    project: projectRoot,
+    tender: "tender/1.docx",
+    draft: "商务分册",
+    ranges: [{ from: "p:0", to: "p:24" }],
+  });
+
+  // Insert 12 distinct ~1.25 MB incompressible PNGs (~15 MB total DOCX)
+  const imgPaths: string[] = [];
+  for (let i = 0; i < 12; i++) {
+    const raw = randomBytes(700 * 600 * 3);
+    const png = await sharp(raw, { raw: { width: 700, height: 600, channels: 3 } })
+      .png({ compressionLevel: 1 })
+      .toBuffer();
+    const relImg = `materials/big-${i}.png`;
+    await fs.writeFile(path.join(projectRoot, relImg), png);
+    imgPaths.push(relImg);
+  }
+  await executeProjectCommand(host, {
+    action: "edit",
+    project: projectRoot,
+    draft: "商务分册",
+    ops: [{ op: "insert_image", at: "p:24", images: imgPaths, position: "after" }],
+  });
+
+  const draftPath = path.join(projectRoot, "draft", "商务分册.docx");
+  const beforeBytes = await fs.readFile(draftPath);
+  assert.ok(beforeBytes.length > 14 * 1024 * 1024, `expected >14 MiB docx, got ${beforeBytes.length}`);
+
+  // Warm NodeHostPort validatedImageCache so measurement reflects real repeated-session steady state
+  const warmParts = await validatePackageStructure(beforeBytes);
+  for (const [part, bytes] of warmParts) {
+    if (part.endsWith(".png")) await host.validateImage(bytes, "image/png");
+  }
+
+  // Submit 25-op batch where 24 ops are valid and op #24 fails with blank: 99
+  const ops = Array.from({ length: 24 }, (_, i) => ({
+    op: "replace" as const,
+    at: `p:${i}`,
+    blank: 0,
+    value: `已填${i}`,
+  }));
+  ops.push({ op: "replace" as const, at: "p:24", blank: 99, value: "无效空白" });
+
+  const t0 = performance.now();
+  let caught: Error | undefined;
+  try {
+    await executeProjectCommand(host, {
+      action: "edit",
+      project: projectRoot,
+      draft: "商务分册",
+      ops,
+    });
+  } catch (err) {
+    caught = err as Error;
+  }
+  const elapsedMs = performance.now() - t0;
+
+  assert.ok(caught, "failing 25-op batch must reject atomically");
+  const diag = JSON.parse(caught.message) as {
+    committed: boolean;
+    results: Array<{
+      index: number;
+      status: string;
+      currentBlock?: { address: string; hints: unknown[] };
+    }>;
+  };
+  assert.equal(diag.committed, false);
+  assert.equal(diag.results.length, 25);
+  assert.equal(diag.results.filter((r) => r.status === "rolled_back").length, 24);
+  assert.equal(diag.results[24].status, "rejected");
+  assert.equal(diag.results[24].currentBlock?.address, "p:24");
+
+  const afterBytes = await fs.readFile(draftPath);
+  assert.equal(Buffer.compare(beforeBytes, afterBytes), 0, "failed batch must leave draft unchanged");
+  console.log(
+    `[rollback-benchmark] docx=${(beforeBytes.length / 1024 / 1024).toFixed(2)} MiB, ops=25, elapsed=${elapsedMs.toFixed(1)} ms`,
+  );
+  assert.ok(elapsedMs < 5000, `expected 25-op rollback diagnostic <5000ms on >14 MiB DOCX, got ${elapsedMs.toFixed(1)}ms`);
 });

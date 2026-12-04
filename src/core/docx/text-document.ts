@@ -1,4 +1,4 @@
-import { resolveRelationshipTarget, validatePackageStructure } from './package-structure.js';
+import { resolveRelationshipTarget, validatePackageParts, validatePackageStructure } from './package-structure.js';
 import { validatePackageImages } from './package-images.js';
 import type { HostPort } from '../host.js';
 import { applyTextBatch, applyTextBatchWithMeta, type AppliedTocEffect, type TextBatchEdit } from './text-batch.js';
@@ -28,6 +28,7 @@ export async function editTextDocumentWithMeta(
   pendingFacts?: ReadonlySet<string>,
   typography?: TypographySpec,
   prevalidatedParts?: ReadonlyMap<string, Uint8Array>,
+  options?: { dryRun?: boolean; assumePrevalidatedImagesValid?: boolean },
 ): Promise<{
   bytes: Uint8Array;
   tocEffects: AppliedTocEffect[];
@@ -208,6 +209,26 @@ export async function editTextDocumentWithMeta(
   let edited = fitImageLayout(batchResult.xml, latestStylesXml);
   if (hasToc) ensureUpdateFieldsSetting(parts);
   parts.set('word/document.xml', new TextEncoder().encode(edited));
+  if (options?.dryRun) {
+    validatePackageParts(parts);
+    let onlyImageParts: Set<string> | undefined;
+    if (prevalidatedParts && options.assumePrevalidatedImagesValid) {
+      onlyImageParts = new Set<string>();
+      for (const [part, bytes] of parts) {
+        if (prevalidatedParts.get(part) !== bytes) onlyImageParts.add(part);
+      }
+    }
+    const issues = await validatePackageImages(parts, host, onlyImageParts);
+    if (issues.length) throw new Error(`文件合法性检查失败：${issues.map(issue => `${issue.part}：${issue.reason}`).join('；')}；请修复图片或配置宿主解码器后重试`);
+    return {
+      bytes: new Uint8Array(0),
+      tocEffects: batchResult.tocEffects,
+      nonTocInsertedAddresses: batchResult.nonTocInsertedAddresses,
+      importedMediaHashes,
+      documentXml: edited,
+      validatedParts: parts,
+    };
+  }
   let result = await writeZip(parts);
   let output = await validatePackageStructure(result);
   let issues = await validatePackageImages(output, host);

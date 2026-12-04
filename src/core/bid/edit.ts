@@ -537,10 +537,10 @@ function isIntervalCovered(length: number, intervals: ReadonlyArray<readonly [nu
   return covered >= length;
 }
 
-export async function editBidDraft(input: { name: string; old: Uint8Array; base?: Uint8Array; host?: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'>; ledger: BidLedger; operations: AgentEdit[]; images: Map<AgentEdit, Uint8Array>; markdownImages: Map<AgentEdit, Uint8Array[]>; kbCopies?: ReadonlyMap<AgentEdit, ResolvedKbCopy>; facts?: ReadonlyMap<AgentEdit, FactResolution>; typography?: TypographySpec }): Promise<{ output: Uint8Array; ledger: BidLedger; pending: PendingRecord[]; operations: number; results: Array<{ op: string; status: 'applied'; views: Array<{ address: string; kind: string; text: string }> }> }> {
+export async function editBidDraft(input: { name: string; old: Uint8Array; base?: Uint8Array; host?: Pick<HostPort, 'validateImage' | 'extractDocxPageTexts'>; ledger: BidLedger; operations: AgentEdit[]; images: Map<AgentEdit, Uint8Array>; markdownImages: Map<AgentEdit, Uint8Array[]>; kbCopies?: ReadonlyMap<AgentEdit, ResolvedKbCopy>; facts?: ReadonlyMap<AgentEdit, FactResolution>; typography?: TypographySpec; prevalidatedOldParts?: ReadonlyMap<string, Uint8Array>; dryRun?: boolean; assumePrevalidatedImagesValid?: boolean }): Promise<{ output: Uint8Array; ledger: BidLedger; pending: PendingRecord[]; operations: number; results: Array<{ op: string; status: 'applied'; views: Array<{ address: string; kind: string; text: string }> }> }> {
   const { name, old } = input, ledger = structuredClone(input.ledger);
   const utf8Decoder = new TextDecoder('utf-8', { fatal: true });
-  const oldParts = await validatePackageStructure(old);
+  const oldParts = input.prevalidatedOldParts ?? await validatePackageStructure(old);
   const xml = utf8Decoder.decode(oldParts.get('word/document.xml')!);
   const oldStylesXml = oldParts.has('word/styles.xml')
     ? utf8Decoder.decode(oldParts.get('word/styles.xml')!)
@@ -1360,10 +1360,19 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     else if (operation.op === 'check') pushPrepared(operation, { op: 'check', at: operation.at, option: operation.option, checked: operation.checked, yellow, seal });
     else pushPrepared(operation, { op: 'set_cell', at: operation.at, value, yellow, ...(nativeHighlight !== undefined ? { nativeHighlight } : {}), seal });
   }
+  const dryRun = input.dryRun === true;
   const editedResult = prepared.length
-    ? await editTextDocumentWithMeta(old, prepared, input.host, undefined, input.typography, oldParts)
+    ? await editTextDocumentWithMeta(
+        old,
+        prepared,
+        input.host,
+        undefined,
+        input.typography,
+        oldParts,
+        dryRun ? { dryRun: true, assumePrevalidatedImagesValid: input.assumePrevalidatedImagesValid } : undefined,
+      )
     : {
-        bytes: old.slice(),
+        bytes: dryRun ? new Uint8Array(0) : old.slice(),
         tocEffects: [] as AppliedTocEffect[],
         nonTocInsertedAddresses: new Map<number, string[]>(),
         importedMediaHashes: new Map<number, string[]>(),
@@ -1986,6 +1995,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       new Set(pendingFacts.keys()),
       undefined,
       currentParts,
+      dryRun ? { dryRun: true, assumePrevalidatedImagesValid: true } : undefined,
     );
     output = marked.bytes;
     outputXml = marked.documentXml;
@@ -2060,7 +2070,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     }
   }
   ledger.pending.push(...added);
-  ledger.drafts[name] = sha256Hex(output);
+  ledger.drafts[name] = dryRun ? '' : sha256Hex(output);
   Object.assign(input.ledger, ledger);
   return { output, ledger: input.ledger, pending: [...updated, ...added], operations: input.operations.length, results };
 }

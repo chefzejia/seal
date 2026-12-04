@@ -25,10 +25,8 @@ export function resolveRelationshipTarget(base: string, target: string): string 
   return result.join('/');
 }
 
-/** Verify ZIP, XML, OPC content-type registrations and internal relationship targets. */
-export async function validatePackageStructure(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
-  const entries = await readZip(bytes);
-  validateZipIntegrity(bytes, entries);
+/** Validate in-memory OPC parts (XML well-formedness, required Word parts, content types, and relationships). */
+export function validatePackageParts(entries: ReadonlyMap<string, Uint8Array>): void {
   validateXmlParts(entries);
   const contentTypes = entries.get('[Content_Types].xml');
   if (!contentTypes || !entries.has('word/document.xml')) throw new Error('缺少 Word 文档或内容类型清单');
@@ -54,5 +52,12 @@ export async function validatePackageStructure(bytes: Uint8Array): Promise<Map<s
       if (!attributes.Target || !entries.has(resolveRelationshipTarget(base, attributes.Target))) throw new Error(`关系目标不存在：${name} ${attributes.Target ?? ''}`);
     });
   }
+}
+
+/** Verify ZIP, XML, OPC content-type registrations and internal relationship targets. */
+export async function validatePackageStructure(bytes: Uint8Array): Promise<Map<string, Uint8Array>> {
+  const entries = await readZip(bytes);
+  validateZipIntegrity(bytes, entries);
+  validatePackageParts(entries);
   return entries;
 }

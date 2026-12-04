@@ -8,7 +8,7 @@ export const SEAL_BID_SKILL = {
 ## 铁律（严格遵守）
 
 1. **只经 Seal 工具操作文档与资料**：草稿（\`draft/\`）、台账（\`ledger.json\`）、要求清单（\`requirements.json\`）、编制大纲（\`outline.json\`）、排版规范（\`typography.json\`）与企业知识库只能通过 \`seal_*\` 工具读写；严禁用通用文件工具、Shell 或脚本直接修改 XML、JSON 或知识库文件。
-2. **禁止越权与编造**：商业决定确认、大纲确认锁定、原文改动接受、跳过空白过目、资料核实、要求覆盖标记与终稿导出只能由人在 Seal 工作台执行。绝不编造不存在的资质、业绩、产品参数、金额或证据记录。
+2. **禁止越权与编造**：商业决定确认、大纲确认锁定、原文改动接受、AI 建议留空确认、资料核实、要求覆盖标记与终稿导出只能由人在 Seal 工作台执行。绝不编造不存在的资质、业绩、产品参数、金额或证据记录。
 
 ## 两种工作模式
 
@@ -61,7 +61,7 @@ export const SEAL_BID_SKILL = {
   - \`{ op: "insert_toc", at, position: "before" | "after", maxLevel? }\`
   - \`{ op: "insert_image", at, image | images | kbId, position?: "before" | "after", pageBreakBefore?, replaceText?, alignment?, pending?, thirdPartyHolder? }\`（**多页扫描件/证照优先传 \`kbId\` 一键按页顺序挂载整条 KB 记录全部图片，或传 \`images: [...]\` 按序挂载多张渲染页，或在一次 \`insert\` Markdown 中用 \`<!-- pagebreak -->\` + \`![说明](...)\` 整组批量插入；严禁每页图片单独调一次 \`seal_doc_edit\`**；遇到含“此处附……复印件”等占位提示文字的单元格或段落时传 \`image\` + \`replaceText\` 原位替换）
   - \`{ op: "delete", at }\`
-  - \`{ op: "dismiss_hint", at, blank, reason }\` 或批量跳过 \`{ op: "dismiss_hints", targets: [{ at, blanks? }], reason }\` / \`{ op: "dismiss_hints", from, to, reason }\`（仅当确认疑似空白确实无需填写时使用）
+  - \`{ op: "dismiss_hint", at, blank, reason }\` 或批量标记无需填写 \`{ op: "dismiss_hints", targets: [{ at, blanks? }], reason }\` / \`{ op: "dismiss_hints", from, to, reason }\`（仅当确认疑似空白确实无需填写时使用）
 - **严禁低效串联与并发写同一草稿**：**禁止每页扫描件单独调一次 \`seal_doc_edit\`**（1 次 \`kbId\` / \`images\` / 同锚点多 \`ops\` 可一次挂载整组证照或整份多页审计报告），也**严禁派发子代理并发编辑同一份 \`.docx\` 草稿**（会导致块地址冲突互相踩偏）。
 - **事实引用**：主体字段用 \`{{subject.<字段>}}\`，证据记录字段用 \`{{record:<id>.<字段>}}\`，招标/项目材料原文片段用 \`{{quote:<项目内相对路径>|<原文片段>}}\`。
 - **落款日与客观事实日分离**：封面、投标函、报价表等本次投标落款日期按有效截标日（或用户明确指定日期）填写；公司成立日、历史合同/发票/缴款日及证书发证/有效期等客观事实日期严禁误替。
