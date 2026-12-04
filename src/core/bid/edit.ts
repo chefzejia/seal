@@ -6,7 +6,7 @@ import { isCellEdgeBlock, resolveAddress } from '../docx/addresses.js';
 import { bodyViewNodes } from '../docx/document-view.js';
 import { validatePackageStructure } from '../docx/package-structure.js';
 import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from '../docx/markdown.js';
-import { layoutBox } from '../docx/layout.js';
+import { layoutBox, shouldSuppressPageBreakAfterKeptHeading } from '../docx/layout.js';
 import { startCellBlocks, terminateCellBlocks, type ImageAlignment } from '../docx/image-insert.js';
 import { extractFirstRunPr, injectPageBreakBefore, isMergedContinuation, parseDocumentBody, parseRowCells, xmlElements } from '../docx/xml.js';
 import { editTextDocumentWithMeta, type DocumentEdit } from '../docx/text-document.js';
@@ -1043,6 +1043,9 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           );
         }
       } else if (reasons.length) inserted.set(operation, reasons);
+      const effectivePageBreakBefore =
+        operation.pageBreakBefore === true &&
+        !shouldSuppressPageBreakAfterKeptHeading(xml, oldStylesXml, operation.at, operation.position);
       if (operation.op === 'copy_from_kb' && resolvedCopy!.mode === 'docx') {
         const copyId = sha256Hex(JSON.stringify([name, sha256Hex(old), input.operations.indexOf(operation), 'copy', ledger.kbCopies?.length ?? 0, copyIds.size])).slice(0, 24);
         copyIds.set(operation, copyId);
@@ -1052,7 +1055,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           await previewDocxBlockKinds(resolvedCopy!.sourceDocxBytes, resolvedCopy!.sourceRange, {
             beforeFirst: operation.position === 'before' && isCellEdgeBlock(xml, operation.at, 'first'),
             afterLast: operation.position === 'after' && isCellEdgeBlock(xml, operation.at, 'last'),
-            pageBreakBefore: operation.pageBreakBefore,
+            pageBreakBefore: effectivePageBreakBefore,
           }),
         );
         pushPrepared(operation, {
@@ -1061,7 +1064,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           position: operation.position,
           sourceDocx: resolvedCopy!.sourceDocxBytes,
           sourceRange: resolvedCopy!.sourceRange,
-          ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}),
+          ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: effectivePageBreakBefore } : {}),
           copySeal,
         });
         continue;
@@ -1102,7 +1105,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const width = layoutBox(xml, position, { stylesXml: oldStylesXml }).width / 635;
       const pictureBlocks = new Map(parsed.images.flatMap((image, index) => [[image.placeholder, { paragraph: '<w:p/>', width, atomic: !!imageCaptions[index] }] as const]));
       let content = layoutCaptionedImages(markdownBlocks(effectiveMarkdown, { tokens: parsed.tokens, widthTwips: width, typography: input.typography }).xml, pictureBlocks, operation.at.includes('/c:'));
-      if (operation.pageBreakBefore) content = injectPageBreakBefore(content);
+      if (effectivePageBreakBefore) content = injectPageBreakBefore(content);
       if (operation.position === 'after' && isCellEdgeBlock(xml, operation.at, 'last')) content = terminateCellBlocks(content);
       if (operation.position === 'before' && isCellEdgeBlock(xml, operation.at, 'first')) content = startCellBlocks(content);
       let copySeal: { name: string; id: number } | undefined;
@@ -1112,7 +1115,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         copySeal = { name: `_Seal_C_${copyId}`, id: nextBookmark++ };
       }
       insertionBlocks.set(operation, parseDocumentBody(`<w:document><w:body>${content}</w:body></w:document>`).blocks);
-      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: effectiveMarkdown, ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}), yellow: false, images: effectiveImages, imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals, ...(copySeal ? { copySeal } : {}) }); continue;
+      pushPrepared(operation, { op: 'insert', at: operation.at, position: operation.position, markdown: effectiveMarkdown, ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: effectivePageBreakBefore } : {}), yellow: false, images: effectiveImages, imageSeals, imageCaptions, markdownLiterals: fact?.markdownLiterals, ...(copySeal ? { copySeal } : {}) }); continue;
     }
     if (operation.op === 'insert_rows') {
       if (reasons.length) inserted.set(operation, reasons);

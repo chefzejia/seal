@@ -8,6 +8,8 @@ import { writeZip } from "../src/core/docx/zip.js";
 import { KnowledgeBase } from "../src/core/kb/index.js";
 import { SEAL_BID_SKILL } from "../src/shells/dsh/seal-bid-skill.js";
 import { zh, en } from "../src/shells/dsh/client-locale.js";
+import { createProjectViews } from "../src/shells/dsh/client/projects.js";
+import type { ClientRuntime, Overview } from "../src/shells/dsh/client/types.js";
 import { WorkbenchHost } from "../src/shells/dsh/workbench-host.js";
 import { NodeHostPort } from "../src/shells/node-host.js";
 import { knowledgeBasesRoot } from "../src/shells/knowledge-base-service.js";
@@ -517,4 +519,219 @@ test("WorkbenchHost.review enriches real C12 missing-response items from require
   assert.equal(c12Group.items[1].id, "R06");
   assert.equal(c12Group.items[1].title, "R06 · 资格要求");
   assert.equal(c12Group.items[1].value, "投标人须提供近三年财务审计报告");
+});
+
+test("reviewItems formats media pending labels via KB titles, deduplicates C05 reasons without double semicolons, and hides text modify on media items", () => {
+  const results = emptyResults();
+  results.C04 = [
+    {
+      id: "m-unverified",
+      category: "待核对",
+      note: "图片证据未核实或效期、主体未知",
+      value: "图片证据（kb:rec-mgr/files/rec-mgr/manager-cert.png、kb:rec-unknown/files/rec-unknown/other.png）",
+      address: "p:17",
+      media: true,
+    },
+    {
+      id: "quote-1",
+      category: "报价",
+      note: "总价",
+      value: "￥1,580.00万元",
+      address: "t:0/r:1/c:1/p:0",
+    },
+  ];
+  results.C05 = [
+    { id: "m-unverified", note: "图片证据未核实或效期、主体未知" },
+    { id: "m-unverified", reason: "事实来源未核实" },
+    { id: "m-unverified", reason: "事实来源未核实" },
+    { id: "m-unverified", reason: "引用资料未核实或效期、主体未知" },
+  ];
+  const report = { draft: "商务与技术标", complete: true, results, limitations: [] };
+  const items = reviewItems(
+    [report],
+    new Map(),
+    [],
+    [],
+    [{ id: "rec-mgr", title: "项目经理高级工程师职称证书", type: "人员证书" }],
+  );
+
+  const mediaItem = items.find((item) => item.id === "m-unverified")!;
+  assert.equal(
+    mediaItem.value,
+    "图片证据：项目经理高级工程师职称证书（manager-cert.png）、other.png",
+  );
+  assert.equal(
+    mediaItem.reason,
+    "图片证据未核实或效期、主体未知；事实来源未核实；引用资料未核实或效期、主体未知",
+  );
+  assert.ok(!mediaItem.reason.includes("；；"));
+  assert.ok(mediaItem.actions.includes("confirm"));
+  assert.ok(!mediaItem.actions.includes("modify"));
+
+  const quoteItem = items.find((item) => item.id === "quote-1")!;
+  assert.equal(quoteItem.value, "￥1,580.00万元");
+  assert.ok(quoteItem.actions.includes("modify"));
+});
+
+test("ProjectList exposes openWorkbench without auto-prompting AI on direct projects with drafts and hides dead-end outline button", async () => {
+  assert.equal(zh.openWorkbench, "打开工作台");
+  assert.equal(en.openWorkbench, "Open workbench");
+
+  const associatedCalls: Array<{ id: string; prompt: boolean }> = [];
+  const collectElements = (node: any, out: any[] = []): any[] => {
+    if (!node) return out;
+    if (Array.isArray(node)) {
+      for (const child of node) collectElements(child, out);
+      return out;
+    }
+    if (typeof node === "function") return out;
+    if (typeof node === "object" && "type" in node) {
+      if (typeof node.type === "function") {
+        collectElements(node.type(node.props ?? {}), out);
+      } else {
+        out.push(node);
+        collectElements(node.props?.children, out);
+      }
+    }
+    return out;
+  };
+
+  const mockReact = {
+    createElement: (type: unknown, props?: Record<string, unknown>, ...children: unknown[]) => ({
+      type,
+      props: { ...(props ?? {}), children: children.length === 1 ? children[0] : children },
+    }),
+    Fragment: "fragment",
+    useState: <T>(initial: T | (() => T)) => [
+      typeof initial === "function" ? (initial as () => T)() : initial,
+      () => {},
+    ],
+    useEffect: () => {},
+    useRef: <T>(value: T) => ({ current: value }),
+    useSyncExternalStore: <T>(_sub: unknown, snapshot: () => T) => snapshot(),
+  };
+
+  const rt = {
+    React: mockReact,
+    h: mockReact.createElement,
+    ctx: {
+      sessions: {
+        list: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ phase: "ready", ids: [], byId: {} }),
+        },
+      },
+      workspaces: {
+        list: {
+          subscribe: () => () => {},
+          getSnapshot: () => ({ archivedSessionIds: [] }),
+        },
+      },
+    },
+    t: (key: keyof typeof zh) => zh[key],
+    outlineStatusMeta: () => ({ className: "seal-badge", label: "无大纲" }),
+    api: async () => ({}),
+    useAction: () => ({
+      busy: false,
+      error: null,
+      run: async (fn: () => Promise<void>) => fn(),
+    }),
+    actionStatus: () => null,
+    useInlineDelete: () => ({
+      targetKey: null,
+      busy: false,
+      error: null,
+      open: () => {},
+      close: () => {},
+      confirm: async () => {},
+    }),
+    renderDeleteConfirm: () => null,
+    FilePicker: () => null,
+    openReview: () => {},
+    associate: async (project: { id: string }, prompt: boolean) => {
+      associatedCalls.push({ id: project.id, prompt });
+    },
+  } as unknown as ClientRuntime;
+
+  const { ProjectList } = createProjectViews(rt);
+  const overview: Overview = {
+    vaults: [{ vaultId: "v1", name: "测试库" }],
+    projects: [
+      {
+        id: "proj-direct-with-draft",
+        root: "/tmp/proj-direct",
+        project: {
+          name: "已有草稿直写项目",
+          vaultId: "v1",
+          deadline: "2028-12-31",
+          workflowMode: "direct",
+          drafts: ["商务与技术标"],
+        },
+        outlineSummary: {
+          kind: "missing",
+          confirmationStatus: "missing",
+          confirmedAt: null,
+          totalNodes: 0,
+          includedNodes: 0,
+          excludedNodes: 0,
+          missingMaterials: 0,
+          needsReviewMaterials: 0,
+          uncoveredRequirements: 0,
+          c17Gaps: 0,
+          volumeCount: 0,
+        },
+      },
+      {
+        id: "proj-fresh-outline",
+        root: "/tmp/proj-fresh",
+        project: {
+          name: "新建大纲项目",
+          vaultId: "v1",
+          deadline: "2028-12-31",
+          workflowMode: "outline_first",
+          drafts: [],
+        },
+        outlineSummary: {
+          kind: "missing",
+          confirmationStatus: "missing",
+          confirmedAt: null,
+          totalNodes: 0,
+          includedNodes: 0,
+          excludedNodes: 0,
+          missingMaterials: 0,
+          needsReviewMaterials: 0,
+          uncoveredRequirements: 0,
+          c17Gaps: 0,
+          volumeCount: 0,
+        },
+      },
+    ],
+  };
+
+  const tree = ProjectList({
+    overview,
+    reload: () => {},
+    onGoStart: () => {},
+    onOpenOutline: () => {},
+  });
+  const articles = collectElements(tree).filter((el) => el.type === "article");
+  assert.equal(articles.length, 2);
+
+  const directButtons = collectElements(articles[0]).filter((el) => el.type === "button");
+  const directLabels = directButtons.map((btn) => btn.props.children);
+  assert.ok(directLabels.includes("打开工作台"));
+  assert.ok(!directLabels.includes("创建关联会话"));
+  assert.ok(!directLabels.includes("编辑大纲"));
+  await directButtons.find((btn) => btn.props.children === "打开工作台")!.props.onClick();
+
+  const freshButtons = collectElements(articles[1]).filter((el) => el.type === "button");
+  const freshLabels = freshButtons.map((btn) => btn.props.children);
+  assert.ok(freshLabels.includes("创建关联会话"));
+  assert.ok(freshLabels.includes("编辑大纲"));
+  await freshButtons.find((btn) => btn.props.children === "创建关联会话")!.props.onClick();
+
+  assert.deepEqual(associatedCalls, [
+    { id: "proj-direct-with-draft", prompt: false },
+    { id: "proj-fresh-outline", prompt: true },
+  ]);
 });

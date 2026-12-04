@@ -20,7 +20,7 @@ import {
   sha256Hex,
   writeZip,
 } from '../src/core/docx/index.js';
-import { auditImageLayout, layoutBox } from '../src/core/docx/layout.js';
+import { auditImageLayout, layoutBox, shouldSuppressPageBreakAfterKeptHeading } from '../src/core/docx/layout.js';
 import { markdownBlocks } from '../src/core/docx/markdown.js';
 import { outline, usableHeadingStyles } from '../src/core/docx/outline.js';
 import { auditSealPending } from '../src/core/docx/pending-audit.js';
@@ -321,6 +321,34 @@ test('layout overhaul 7: insert_toc supports maxLevel 1..6 and defaults minLevel
   ]);
   assert.match(autoToc.xml, /TOC \\o "1-4" \\h \\z \\u/);
 
+  // Auto maxLevel on H1-rooted tender containing H4 independent materials -> 1-4 (captures H1..H4, keeps H6 opt-in)
+  const h1WithH4Doc = await makeDoc(
+    [
+      '<w:p><w:r><w:t>目录</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>一、投标函</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>3.1 核心资质</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>3.1.1 生产许可</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="3"/></w:pPr><w:r><w:t>3.1.1.1 制造许可证</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="5"/></w:pPr><w:r><w:t>a. 六级细项</w:t></w:r></w:p>',
+    ].join(''),
+  );
+  const autoH1WithH4 = applyInsertToc(await xmlOf(h1WithH4Doc), { op: 'insert_toc', at: 'p:0', position: 'after' }, '');
+  assert.match(autoH1WithH4.xml, /TOC \\o "1-4" \\h \\z \\u/);
+  assert.ok(autoH1WithH4.entries.some(e => e.level === 4 && e.title === '3.1.1.1 制造许可证'));
+  assert.ok(!autoH1WithH4.entries.some(e => e.level === 6));
+
+  // Auto maxLevel on H1-rooted tender with only H1..H3 still stays 1-3
+  const h1Max3Doc = await makeDoc(
+    [
+      '<w:p><w:r><w:t>目录</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>一、投标函</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="1"/></w:pPr><w:r><w:t>1.1 响应</w:t></w:r></w:p>',
+      '<w:p><w:pPr><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>1.1.1 承诺</w:t></w:r></w:p>',
+    ].join(''),
+  );
+  const autoH1Max3 = applyInsertToc(await xmlOf(h1Max3Doc), { op: 'insert_toc', at: 'p:0', position: 'after' }, '');
+  assert.match(autoH1Max3.xml, /TOC \\o "1-3" \\h \\z \\u/);
+
   // Explicit maxLevel: 6 includes level 6
   const fullBytes = await editTextDocument(doc, [{ op: 'insert_toc', at: 'p:0', position: 'after', maxLevel: 6 }]);
   const fullXml = await xmlOf(fullBytes);
@@ -580,4 +608,167 @@ test('layout overhaul 9: verified historical record.*.amount stays white in 合�
   const whiteInsertedRowCell = resolveAddress(draftXml, 't:0/r:2/c:1').xml;
   assert.doesNotMatch(whiteInsertedRowCell, /w:val="yellow"/);
   assert.match(whiteInsertedRowCell, /128\.5万元/);
+});
+
+test('layout overhaul 10: shouldSuppressPageBreakAfterKeptHeading prevents stranding bare kept headings across insert and copy_from_kb', async t => {
+  const sampleXml = `<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body>
+    <w:p><w:pPr><w:keepNext/><w:outlineLvl w:val="2"/></w:pPr><w:r><w:t>3.1.1 分类标题</w:t></w:r></w:p>
+    <w:p><w:r><w:t>普通正文</w:t></w:r></w:p>
+    <w:tbl><w:tblGrid><w:gridCol w:w="4000"/></w:tblGrid><w:tr><w:tc><w:p><w:r><w:t>表格</w:t></w:r></w:p></w:tc></w:tr></w:tbl>
+    <w:p><w:pPr><w:keepNext/><w:outlineLvl w:val="2"/></w:pPr><w:r><w:drawing/></w:r><w:r><w:t>带图</w:t></w:r></w:p>
+    <w:p><w:pPr><w:keepNext/><w:outlineLvl w:val="9"/></w:pPr><w:r><w:t>非大纲段</w:t></w:r></w:p>
+  </w:body></w:document>`;
+  assert.equal(shouldSuppressPageBreakAfterKeptHeading(sampleXml, '', 'p:0', 'after'), true);
+  assert.equal(shouldSuppressPageBreakAfterKeptHeading(sampleXml, '', 'p:1', 'before'), true);
+  assert.equal(shouldSuppressPageBreakAfterKeptHeading(sampleXml, '', 'p:1', 'after'), false);
+  assert.equal(shouldSuppressPageBreakAfterKeptHeading(sampleXml, '', 't:0', 'after'), false);
+  assert.equal(shouldSuppressPageBreakAfterKeptHeading(sampleXml, '', 'p:3', 'after'), false);
+  assert.equal(shouldSuppressPageBreakAfterKeptHeading(sampleXml, '', 'p:4', 'after'), false);
+
+  const home = path.resolve('.tmp', `layout-suppress-pb-${randomUUID()}`);
+  const prev = process.env.SEAL_HOME;
+  process.env.SEAL_HOME = home;
+  await fs.mkdir(home, { recursive: true });
+  t.after(async () => {
+    if (prev === undefined) delete process.env.SEAL_HOME;
+    else process.env.SEAL_HOME = prev;
+    await fs.rm(home, { recursive: true, force: true });
+  });
+
+  const host = new NodeHostPort();
+  const kb = new KnowledgeBase(host, path.join(home, 'vaults'));
+  const vault = await kb.createVault({ vaultId: 'pb-keep-vault', name: '防孤立分页库' });
+  await kb.save(vault.vaultId, { action: 'update', kind: 'subject', fields: { legalName: '测试企业' } });
+  await kb.verify(vault.vaultId, 'subject', 'subject', ['legalName']);
+  const portraitA = await sharp({ create: { width: 900, height: 1400, channels: 3, background: '#0f766e' } }).png().toBuffer();
+  const portraitB = await sharp({ create: { width: 900, height: 1400, channels: 3, background: '#1d4ed8' } }).png().toBuffer();
+
+  const recA = await kb.save(vault.vaultId, {
+    action: 'create',
+    kind: 'record',
+    fields: { type: '许可证', title: '特种设备制造许可证', holder: '测试企业', validUntil: '2029-12-31' },
+    body: '',
+  });
+  await kb.save(vault.vaultId, { action: 'attach_file', kind: 'record', id: recA.id!, file: { fileName: 'a.png', bytes: new Uint8Array(portraitA) } });
+  await kb.verify(vault.vaultId, 'record', recA.id!);
+  const recB = await kb.save(vault.vaultId, {
+    action: 'create',
+    kind: 'record',
+    fields: { type: '人员证书', title: '项目经理职称证', employer: '测试企业', validUntil: '2029-12-31' },
+    body: '',
+  });
+  await kb.save(vault.vaultId, { action: 'attach_file', kind: 'record', id: recB.id!, file: { fileName: 'b.png', bytes: new Uint8Array(portraitB) } });
+  await kb.verify(vault.vaultId, 'record', recB.id!);
+  const recAFile = ((await kb.get(vault.vaultId, 'record', recA.id!)).fields.files as string[])[0]!;
+  const recBFile = ((await kb.get(vault.vaultId, 'record', recB.id!)).fields.files as string[])[0]!;
+
+  const srcDocx = path.join(home, 'verbatim-after-sales.docx');
+  await fs.writeFile(
+    srcDocx,
+    await makeDoc(
+      '<w:p><w:pPr><w:keepNext/><w:outlineLvl w:val="3"/></w:pPr><w:r><w:t>2.2.1 售后服务及应急承诺</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>7x24小时现场响应保障正文。</w:t></w:r></w:p>',
+    ),
+  );
+  const ingested = await kb.ingestMaterials(vault.vaultId, [{ kind: 'docx', sourcePath: srcDocx, originalPath: srcDocx }], path.join(home, 'stage'));
+  const cand = await kb.getCandidate(vault.vaultId, ingested.candidates[0].id);
+  const matDocx = await kb.save(vault.vaultId, {
+    action: 'create',
+    kind: 'material',
+    fields: { title: '售后服务承诺', sourceDocx: cand.fields.sourceDocx, sourceRange: cand.fields.sourceRange },
+    body: cand.body,
+  });
+
+  const tenderPath = path.join(home, 'tender.docx');
+  await fs.writeFile(
+    tenderPath,
+    await makeDoc(
+      '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>一、投标函</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>致采购方：我方确认全部商业及技术条款，满足本项目交付需求。</w:t></w:r></w:p>' +
+      '<w:p><w:pPr><w:outlineLvl w:val="0"/></w:pPr><w:r><w:t>三、资格及服务方案</w:t></w:r></w:p>' +
+      '<w:p><w:r><w:t>以下为企业核心资质及售后服务响应。</w:t></w:r></w:p>',
+    ),
+  );
+  const root = path.join(home, 'proj');
+  await runProject(host, ['init', '--root', root, '--name', '防孤立测试', '--deadline', '2028-12-31', '--vault', vault.vaultId, '--tender', tenderPath]);
+  await runProject(host, ['extract', '--project', root, '--tender', 'tender/1.docx', '--draft', 'bid', '--ranges', '[{"from":"p:0","to":"p:3"}]']);
+
+  const tail = async () => {
+    const read = (await runProject(host, ['read', '--project', root, '--file', 'bid', '--mode', 'blocks', '--limit', '200'])) as {
+      items: Array<{ address?: string }>;
+    };
+    return read.items.filter(i => i.address && !i.address.includes('/')).at(-1)!.address!;
+  };
+
+  await runProject(host, [
+    'edit',
+    '--project', root,
+    '--draft', 'bid',
+    '--ops',
+    JSON.stringify([{ op: 'insert', at: await tail(), position: 'after', markdown: '## 3.1 资质证明\n\n### 3.1.1 生产许可' }]),
+  ]);
+  await runProject(host, [
+    'edit',
+    '--project', root,
+    '--draft', 'bid',
+    '--ops',
+    JSON.stringify([{
+      op: 'insert',
+      at: await tail(),
+      position: 'after',
+      pageBreakBefore: true,
+      markdown: `#### 3.1.1.1 特种设备许可证\n\n![证A](kb:${recA.id}/${recAFile})`,
+    }]),
+  ]);
+  await runProject(host, [
+    'edit',
+    '--project', root,
+    '--draft', 'bid',
+    '--ops',
+    JSON.stringify([{
+      op: 'insert',
+      at: await tail(),
+      position: 'after',
+      pageBreakBefore: true,
+      markdown: `#### 3.1.1.2 人员证书\n\n![证B](kb:${recB.id}/${recBFile})`,
+    }]),
+  ]);
+  await runProject(host, [
+    'edit',
+    '--project', root,
+    '--draft', 'bid',
+    '--ops',
+    JSON.stringify([{ op: 'insert', at: await tail(), position: 'after', markdown: '### 3.2 售后服务方案' }]),
+  ]);
+  await runProject(host, [
+    'edit',
+    '--project', root,
+    '--draft', 'bid',
+    '--ops',
+    JSON.stringify([{ op: 'copy_from_kb', at: await tail(), position: 'after', kbId: matDocx.id, mode: 'docx', pageBreakBefore: true }]),
+  ]);
+
+  const draftBytes = new Uint8Array(await fs.readFile(path.join(root, 'draft/bid.docx')));
+  const draftXml = await xmlOf(draftBytes);
+  const blocks = parseDocumentBody(draftXml).blocks.filter(b => b.kind === 'paragraph');
+  const h3111 = blocks.find(b => editableText(b.xml).includes('3.1.1.1'))!;
+  const h3112 = blocks.find(b => editableText(b.xml).includes('3.1.1.2'))!;
+  const h221 = blocks.find(b => editableText(b.xml).includes('2.2.1'))!;
+  assert.doesNotMatch(h3111.xml, /<w:pageBreakBefore\/>/, 'First child immediately after kept ### 3.1.1 must suppress pageBreakBefore');
+  assert.match(h3112.xml, /<w:pageBreakBefore\/>/, 'Sibling material after image must retain pageBreakBefore');
+  assert.doesNotMatch(h221.xml, /<w:pageBreakBefore\/>/, 'copy_from_kb immediately after kept ### 3.2 must suppress pageBreakBefore');
+
+  if (findSofficeBinary()) {
+    const pages = await host.extractDocxPageTexts(draftBytes);
+    assert.ok(
+      pages.some(
+        page =>
+          page.includes('3.1 资质证明') &&
+          page.includes('3.1.1 生产许可') &&
+          page.includes('3.1.1.1 特种设备许可证'),
+      ),
+      'Kept 3.1 / 3.1.1 headings must stay on same page as child 3.1.1.1',
+    );
+    assert.ok(pages.some(page => page.includes('3.2 售后服务方案') && page.includes('2.2.1')), 'Kept 3.2 heading must stay on same page as child 2.2.1');
+  }
 });

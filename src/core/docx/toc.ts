@@ -667,7 +667,9 @@ export function applyInsertToc(
     candidateHeadings.length > 0
       ? (() => {
           const docMinLevel = Math.min(...candidateHeadings.map(item => item.level));
-          return (docMinLevel <= 1 ? 3 : Math.min(6, docMinLevel + 2)) as TocMaxLevel;
+          const docMaxLevel = Math.max(...candidateHeadings.map(item => item.level));
+          if (docMinLevel <= 1) return (docMaxLevel >= 4 ? 4 : 3) as TocMaxLevel;
+          return Math.min(6, docMinLevel + 2) as TocMaxLevel;
         })()
       : 3
   );

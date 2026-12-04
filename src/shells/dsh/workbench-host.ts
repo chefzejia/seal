@@ -168,6 +168,7 @@ async function itemsFor(snapshot: Snapshot): Promise<ReviewItem[]> {
     blocks,
     outlines,
     snapshot.requirements.kind === "value" ? snapshot.requirements.items : [],
+    snapshot.kbRecords,
   );
 }
 

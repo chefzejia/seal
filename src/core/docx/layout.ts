@@ -1,6 +1,13 @@
-import { childElementIndex, parseWordStyleIndex, resolveStyleChain } from './styles.js';
+import {
+  childElementIndex,
+  parseWordStyleIndex,
+  resolveStyleChain,
+  styleChain,
+  styleResolvedHeadingLevel,
+  wordStyles,
+} from './styles.js';
 import { editableText } from './visible-surgery.js';
-import { xmlAttributes, xmlElements } from './xml.js';
+import { parseDocumentBody, xmlAttributes, xmlElements } from './xml.js';
 import { paragraphLayout } from './layout-paragraph.js';
 
 export const CAPTION_HALF_POINTS = 20;
@@ -217,4 +224,52 @@ export function auditImageLayout(documentXml: string, stylesXml = ''): Array<{ a
     issues.push({ address, reason: 'Seal 图片尺寸超过所在位置的可用版面或尺寸无效', width, height, available });
   }
   return issues;
+}
+
+/** Return true when the immediately preceding body block is a kept text heading so an inserted pageBreakBefore would strand it alone. */
+export function shouldSuppressPageBreakAfterKeptHeading(
+  documentXml: string,
+  stylesXml: string,
+  at: string,
+  position: 'before' | 'after',
+): boolean {
+  if (at.includes('/')) return false;
+  const parsedBody = parseDocumentBody(documentXml);
+  const blocks = parsedBody.blocks.filter(
+    (block) => block.kind === 'paragraph' || block.kind === 'table',
+  );
+  const anchorIdx = blocks.findIndex(
+    (block) => `${block.kind === 'paragraph' ? 'p' : 't'}:${block.index}` === at,
+  );
+  if (anchorIdx < 0) return false;
+  const prevIdx = position === 'after' ? anchorIdx : anchorIdx - 1;
+  if (prevIdx < 0) return false;
+  const prev = blocks[prevIdx];
+  if (prev.kind !== 'paragraph') return false;
+  if (/<w:(?:drawing|pict|object)\b/.test(prev.xml)) return false;
+  if (/<w:br\b[^>]*\bw:type\s*=\s*["']page["']/.test(prev.xml)) return false;
+  if (!editableText(prev.xml).trim()) return false;
+  const nodes = xmlElements(documentXml);
+  const pNodeIdx = nodes.findIndex(
+    (node) => node.name === 'w:p' && node.start === parsedBody.prefixXml.length + prev.startOffset,
+  );
+  if (pNodeIdx < 0) return false;
+  if (!paragraphLayout(documentXml, stylesXml).keepNext(pNodeIdx)) return false;
+  const prevElements = xmlElements(prev.xml);
+  const p = prevElements.findIndex((el) => el.name === 'w:p');
+  const pPr = prevElements.findIndex((el) => el.parent === p && el.name === 'w:pPr');
+  const explicit = prevElements.find((el) => el.parent === pPr && el.name === 'w:outlineLvl');
+  if (explicit) {
+    const val = xmlAttributes(prev.xml, explicit).get('w:val');
+    return val !== undefined && /^[0-8]$/.test(val);
+  }
+  const styles = wordStyles(stylesXml);
+  const pStyle = prevElements.find((el) => el.parent === pPr && el.name === 'w:pStyle');
+  const styleId = pStyle ? xmlAttributes(prev.xml, pStyle).get('w:val') : styles.defaultParagraph;
+  let level = styleResolvedHeadingLevel(styleChain(styles, styleId, 'paragraph'), styles.defaultOutline);
+  if (!level && !styles.styles.has(styleId ?? '')) {
+    const heading = /^(?:heading|标题)\s*([1-9])$/i.exec(styleId ?? '');
+    if (heading) level = Number(heading[1]);
+  }
+  return level > 0;
 }

@@ -455,62 +455,78 @@ export function createProjectViews(rt: ClientRuntime) {
                     { className: "seal-muted" },
                     t("missingSession"),
                   ),
-                h(
-                  "div",
-                  { className: "seal-row" },
-                  h(
-                    "button",
-                    {
-                      className: available ? "seal-btn-primary" : "",
-                      disabled:
-                        action.busy ||
-                        projectDelete.busy ||
-                        sessions.phase !== "ready" ||
-                        !!archived,
-                      onClick: () =>
-                        action.run(async () => {
-                          if (available) await openReview(sessionId);
-                          else {
-                            await associate(
-                              {
-                                ...project,
-                                vaultName:
-                                  project.vaultName ??
-                                  (project.project?.vaultId
-                                    ? (vaultNameById.get(
-                                        project.project.vaultId,
-                                      ) ?? null)
-                                    : null),
-                              },
-                              true,
-                            );
-                            props.reload();
-                          }
-                        }),
-                    },
-                    available ? t("continue") : t("newSession"),
-                  ),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "seal-btn-sm",
-                      disabled: action.busy || projectDelete.busy,
-                      onClick: () => props.onOpenOutline(project.id),
-                    },
-                    t("editOutline"),
-                  ),
-                  h(
-                    "button",
-                    {
-                      type: "button",
-                      className: "seal-btn-danger seal-btn-sm",
-                      disabled: action.busy || projectDelete.busy,
-                      onClick: () => projectDelete.open(project.id),
-                    },
-                    t("deleteProject"),
-                  ),
-                ),
+                (() => {
+                  const hasExistingWork =
+                    (project.project?.drafts?.length ?? 0) > 0 ||
+                    project.outlineSummary?.kind === "value";
+                  const showOutlineAction =
+                    project.outlineSummary?.kind !== "missing" ||
+                    project.project?.workflowMode !== "direct";
+                  return h(
+                    "div",
+                    { className: "seal-row" },
+                    h(
+                      "button",
+                      {
+                        className:
+                          available || hasExistingWork
+                            ? "seal-btn-primary"
+                            : "",
+                        disabled:
+                          action.busy ||
+                          projectDelete.busy ||
+                          sessions.phase !== "ready" ||
+                          !!archived,
+                        onClick: () =>
+                          action.run(async () => {
+                            if (available) await openReview(sessionId);
+                            else {
+                              await associate(
+                                {
+                                  ...project,
+                                  vaultName:
+                                    project.vaultName ??
+                                    (project.project?.vaultId
+                                      ? (vaultNameById.get(
+                                          project.project.vaultId,
+                                        ) ?? null)
+                                      : null),
+                                },
+                                !hasExistingWork,
+                              );
+                              props.reload();
+                            }
+                          }),
+                      },
+                      available
+                        ? t("continue")
+                        : hasExistingWork
+                          ? t("openWorkbench")
+                          : t("newSession"),
+                    ),
+                    showOutlineAction &&
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "seal-btn-sm",
+                          disabled: action.busy || projectDelete.busy,
+                          onClick: () => props.onOpenOutline(project.id),
+                        },
+                        t("editOutline"),
+                      ),
+                    h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "seal-btn-danger seal-btn-sm",
+                        disabled: action.busy || projectDelete.busy,
+                        onClick: () => projectDelete.open(project.id),
+                      },
+                      t("deleteProject"),
+                    ),
+                  );
+                })(),
               ),
           renderDeleteConfirm({
             active: projectDelete.targetKey === project.id,

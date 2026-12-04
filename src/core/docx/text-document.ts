@@ -7,7 +7,7 @@ import { writeZip } from './zip.js';
 import { usableHeadingStyles, xmlAttributes } from './outline.js';
 import { imageParagraph, prepareImage, startCellBlocks, terminateCellBlocks, type ImageAlignment } from './image-insert.js';
 import { layoutCaptionedImages, markdownBlocks, markdownImageTokens } from './markdown.js';
-import { fitImageLayout, layoutBox } from './layout.js';
+import { fitImageLayout, layoutBox, shouldSuppressPageBreakAfterKeptHeading } from './layout.js';
 import { isCellEdgeBlock, resolveAddress } from './addresses.js';
 import { extractFirstParagraphPr, injectPageBreakBefore, sanitizeInsertedBodyParagraphPr, xmlElements } from './xml.js';
 import { editableText, replaceVisibleRange } from './visible-surgery.js';
@@ -74,6 +74,9 @@ export async function editTextDocumentWithMeta(
         widthTwips: layoutBox(document, position, options).width / 635,
       });
     } else if (edit.op === 'import_docx_blocks') {
+      const effectivePageBreakBefore =
+        edit.pageBreakBefore === true &&
+        !shouldSuppressPageBreakAfterKeptHeading(document, stylesXml, edit.at, edit.position);
       const editIndex = prepared.length;
       const imported = await importDocxBlocks({
         targetParts: parts,
@@ -84,7 +87,7 @@ export async function editTextDocumentWithMeta(
         position: edit.position,
         sourceDocx: edit.sourceDocx,
         sourceRange: edit.sourceRange,
-        pageBreakBefore: edit.pageBreakBefore,
+        pageBreakBefore: effectivePageBreakBefore,
         copySeal: edit.copySeal,
       });
       extraXmlScratch += imported.compiledXml;
@@ -97,6 +100,9 @@ export async function editTextDocumentWithMeta(
         compiledXml: imported.compiledXml,
       });
     } else if (edit.op === 'insert') {
+      const effectivePageBreakBefore =
+        edit.pageBreakBefore === true &&
+        !shouldSuppressPageBreakAfterKeptHeading(document, stylesXml, edit.at, edit.position);
       const parsed = markdownImageTokens(edit.markdown);
       if (parsed.images.length !== (edit.images?.length ?? 0)) throw new Error('Markdown 图片文件未完整提供');
       const anchor = resolveAddress(document, edit.at);
@@ -119,7 +125,7 @@ export async function editTextDocumentWithMeta(
         captioned.set(placeholder, { paragraph: imageParagraph(drawing, caption, pending, seal, atomic, typography?.image?.defaultAlignment ?? 'left'), width: layoutBox(preview, imagePosition, imageOptions).width / 635, atomic });
       }
       content = layoutCaptionedImages(content, captioned, edit.at.includes('/c:'));
-      if (edit.pageBreakBefore) content = injectPageBreakBefore(content);
+      if (effectivePageBreakBefore) content = injectPageBreakBefore(content);
       if (edit.position === 'after' && isCellEdgeBlock(document, edit.at, 'last')) content = terminateCellBlocks(content);
       if (edit.position === 'before' && isCellEdgeBlock(document, edit.at, 'first')) content = startCellBlocks(content);
       if (edit.markdownLiterals?.size) {
@@ -135,7 +141,7 @@ export async function editTextDocumentWithMeta(
         content = `<w:bookmarkStart w:id="${edit.copySeal.id}" w:name="${edit.copySeal.name}"/>${content}<w:bookmarkEnd w:id="${edit.copySeal.id}"/>`;
       }
       extraXmlScratch += content;
-      prepared.push({ ...edit, compiledXml: content });
+      prepared.push({ ...edit, ...(edit.pageBreakBefore !== undefined ? { pageBreakBefore: effectivePageBreakBefore } : {}), compiledXml: content });
     } else {
       prepared.push(edit);
     }

@@ -37,6 +37,12 @@ export interface ReviewRequirementHint {
   source?: { file: string; address: string };
 }
 
+export interface ReviewKbHint {
+  id: string;
+  title?: string;
+  type?: string;
+}
+
 export interface DraftOutlineHint {
   draft: string;
   blockOrder?: readonly string[];
@@ -162,15 +168,40 @@ function resolveSection(
       };
 }
 
+/** Turn raw `kb:<id>/...` media source references into readable KB titles and filenames. */
+function formatReviewMediaValue(
+  raw: string,
+  kbById: ReadonlyMap<string, ReviewKbHint>,
+): string {
+  const match = /^图片证据（([\s\S]+)）$/.exec(raw.trim());
+  if (!match) return raw;
+  const formatted = match[1]
+    .split("、")
+    .map((token) => token.trim())
+    .filter(Boolean)
+    .map((token) => {
+      const kbMatch = /^kb:([^/\s]+)\/(.+)$/.exec(token);
+      if (!kbMatch) return token;
+      const [, entryId, relPath] = kbMatch;
+      const entry = kbById.get(entryId);
+      const fileName = relPath.split("/").pop() || relPath;
+      const title = entry?.title?.trim();
+      return title ? `${title}（${fileName}）` : fileName;
+    });
+  return formatted.length > 0 ? `图片证据：${formatted.join("、")}` : raw;
+}
+
 /** Merge only a uniquely located changed fragment and its exact pending range. */
 export function reviewItems(
   reports: readonly DraftCheckReport[],
   blocks: ReadonlyMap<string, string> = new Map(),
   outlines: readonly DraftOutlineHint[] = [],
   requirements: readonly ReviewRequirementHint[] = [],
+  kbEntries: readonly ReviewKbHint[] = [],
 ): ReviewItem[] {
   const preparedOutlines = prepareOutlines(outlines);
   const reqById = new Map(requirements.map((item) => [item.id, item]));
+  const kbById = new Map(kbEntries.map((entry) => [entry.id, entry]));
   const items: ReviewItem[] = [];
   for (const report of reports)
     for (const [code, issues] of Object.entries(report.results))
@@ -208,7 +239,19 @@ export function reviewItems(
               item.code === "C04" &&
               item.id === id,
           )!;
-          pending.reason += `；${text(issue.reason)}`;
+          const extraReason = text(issue.reason) || text(issue.note);
+          if (extraReason) {
+            const existing = pending.reason
+              ? pending.reason
+                  .split("；")
+                  .map((part) => part.trim())
+                  .filter(Boolean)
+              : [];
+            if (!existing.includes(extraReason)) {
+              existing.push(extraReason);
+              pending.reason = existing.join("；");
+            }
+          }
           continue;
         }
         const address = text(issue.address),
@@ -217,12 +260,17 @@ export function reviewItems(
             address,
             preparedOutlines,
           ),
-          value =
+          rawValue =
             text(issue.value) ||
             text(issue.after) ||
             text(issue.text) ||
             text(issue.hintText) ||
-            (isReqCheck ? reqHint?.text ?? "" : title);
+            (isReqCheck ? reqHint?.text ?? "" : title),
+          value =
+            code === "C04" &&
+            (issue.media === true || /^图片证据（/.test(rawValue))
+              ? formatReviewMediaValue(rawValue, kbById)
+              : rawValue;
         const item: ReviewItem = {
           key: `${report.draft}:${code}:${id}`,
           draft: report.draft,
@@ -252,7 +300,12 @@ export function reviewItems(
         if (["C06", "C07"].includes(code)) item.actions.push("accept");
         if (["C02", "C03"].includes(code) && address)
           item.actions.push("review");
-        if (address && value && ["C04", "C06"].includes(code))
+        if (
+          address &&
+          value &&
+          ["C04", "C06"].includes(code) &&
+          !(code === "C04" && issue.media === true)
+        )
           item.actions.push("modify");
         if (code === "C06" && value && issue.kind === "modified") {
           const block = blocks.get(`${report.draft}:${address}`),
