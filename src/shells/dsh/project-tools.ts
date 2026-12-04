@@ -927,7 +927,7 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             type: "object",
             additionalProperties: true,
             description:
-              "结构化字段对象（禁止传 verified/verifiedAt/verifiedFields 或 __seal*）。subject 允许：legalName、creditCode、legalRepresentative、registeredCapital、establishedOn、address、phone、email、bankName、bankAccount、forbiddenAffiliates、thirdPartyHolders；record 允许：type（营业执照|资质证书|认证证书|许可证|人员证书|社保证明|业绩合同|验收证明|财务审计|纳税证明|信用证明|授权文件|其他）、title、number、issuedOn、holder、employer、validUntil（YYYY-MM-DD|长期|不适用；新版无固定营业期限营业执照可填长期待人核实）、client、projectName、amount、signedOn、files（库内相对路径数组如 files/<batchId>/...；凡含 Word 母本/PDF/散装扫描件的证照记录务必填写勿留空）、source、tags；material 允许：title、tags、source、files。",
+              "结构化字段对象（禁止传 verified/verifiedAt/verifiedFields 或 __seal*）。subject 允许：legalName、creditCode、legalRepresentative、registeredCapital、establishedOn、address、phone、email、bankName、bankAccount、forbiddenAffiliates、thirdPartyHolders；record 允许：type（营业执照|资质证书|认证证书|许可证|人员证书|社保证明|业绩合同|验收证明|财务审计|纳税证明|信用证明|授权文件|其他）、title、number、issuedOn、holder、employer、validUntil（YYYY-MM-DD|长期|不适用；新版无固定营业期限营业执照可填长期待人核实）、client、projectName、amount、signedOn、files（库内相对路径数组如 files/<batchId>/...；凡含 Word 母本/PDF/散装扫描件的证照记录务必填写勿留空）、source、tags（以及仅 create 时可按源文件显式标记传入初始 inclusion: always|on_demand 与 applyWhen）；material 允许：title、tags、source、files、sourceDocx、sourceRange（以及仅 create 时可按源文件显式标记传入初始 inclusion: always|on_demand、reuseMode: verbatim|adapt、applyWhen；未明确标记时省略默认 on_demand/adapt；已有条目仅可在工作台修改策略）。",
           },
           body: { type: "string", description: "条目正文。" },
           filePath: {

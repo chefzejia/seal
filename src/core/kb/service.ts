@@ -560,15 +560,38 @@ export class KnowledgeBase {
     return this.effectiveEntry(vaultId, kind, entryId, await this.readRaw(vaultId, kind, entryId));
   }
 
-  private validateFields(kind: KbKind, fields: Record<string, unknown>): KbFields {
-    const output: KbFields = {};
+  private validateFields(
+    kind: KbKind,
+    fields: Record<string, unknown>,
+    options: { allowPolicy?: boolean } = {},
+  ): KbFields {
+    let output: KbFields = {};
+    const policyPatch: Record<string, unknown> = {};
     for (const [key, value] of Object.entries(fields)) {
       if (privateFields.has(key) || key.startsWith(internalPrefix)) throw new Error('Agent 不能设置核实字段');
-      if (policyFields.has(key)) throw new Error('知识库策略字段（inclusion/reuseMode/applyWhen）只能由人在工作台通过 setPolicy 设置');
+      if (policyFields.has(key)) {
+        if (kind === 'subject') throw new Error('主体档案不支持知识库策略字段');
+        if (!options.allowPolicy) {
+          throw new Error('知识库策略字段（inclusion/reuseMode/applyWhen）仅支持新建条目时设置初始值，已有条目请在工作台通过策略设置修改');
+        }
+        policyPatch[key] = value;
+        continue;
+      }
       if (typeof value === 'string') output[key] = value;
       else if (Array.isArray(value) && value.every(item => typeof item === 'string')) output[key] = [...value];
       else if (typeof value === 'boolean') output[key] = value;
       else throw new Error(`字段「${key}」必须是字符串或字符串列表`);
+    }
+    if (Object.keys(policyPatch).length > 0) {
+      const validated = this.validatePolicyPatch(policyPatch as {
+        inclusion?: KbInclusionPolicy;
+        reuseMode?: KbReuseMode;
+        applyWhen?: string;
+      });
+      if (kind === 'record' && validated.reuseMode === 'verbatim') {
+        throw new Error('证据记录不支持「原文照搬」复用方式（仅写作素材支持 verbatim）');
+      }
+      output = this.applyPolicyPatch(output, validated);
     }
     if (kind === 'subject' && typeof output.creditCode === 'string' && output.creditCode && !isValidCreditCode(output.creditCode)) {
       throw new Error('统一社会信用代码格式或校验位无效');
@@ -667,7 +690,9 @@ export class KnowledgeBase {
       if (privateFields.has(key) || key.startsWith(internalPrefix)) throw new Error('Agent 不能设置核实字段');
       if (policyFields.has(key)) throw new Error('知识库策略字段（inclusion/reuseMode/applyWhen）只能由人在工作台通过 setPolicy 设置');
     }
-    const fieldsInput = this.validateFields(input.kind, input.fields ?? {});
+    const fieldsInput = this.validateFields(input.kind, input.fields ?? {}, {
+      allowPolicy: input.action === 'create' && input.kind !== 'subject',
+    });
     if (input.dismissCandidateIds !== undefined && input.action !== 'create' && input.action !== 'update') {
       throw new Error('dismissCandidateIds 仅支持 create 与 update 动作');
     }

@@ -28,8 +28,14 @@ export const SEAL_KB_SKILL = {
 ### 3. 看图读表提取结构化字段
 - 遇到含扫描件或内嵌图片的候选（包括 Word 母本拆出的图片、PDF 渲染页与散装图片）时，检查候选 \`files\` / \`imageFiles\` 与正文中的图片相对路径，直接读取 \`<vaultRoot>/<relPath>\` 查看图像内容，按允许字段清单提取（严禁传 \`verified\`、\`verifiedAt\`、\`verifiedFields\` 或 \`__seal*\`）：
   - **主体档案（\`subject\`）允许字段**：\`legalName\`、\`creditCode\`（18 位统一社会信用代码，须符合 GB 32100 校验位）、\`legalRepresentative\`、\`registeredCapital\`、\`establishedOn\`（\`YYYY-MM-DD\`）、\`address\`、\`phone\`、\`email\`、\`bankName\`、\`bankAccount\`、\`forbiddenAffiliates\`（字符串数组）、\`thirdPartyHolders\`（字符串数组）；
-  - **证据记录（\`record\`）允许字段**：\`type\`（\`营业执照 | 资质证书 | 认证证书 | 许可证 | 人员证书 | 社保证明 | 业绩合同 | 验收证明 | 财务审计 | 纳税证明 | 信用证明 | 授权文件 | 其他\`）、\`title\`、\`number\`、\`holder\`（人员证书另填 \`employer\`）、\`issuedOn\`（\`YYYY-MM-DD\`）、\`validUntil\`（\`YYYY-MM-DD\` / \`长期\` / 明确写明时填 \`不适用\`）、\`client\`、\`projectName\`、\`amount\`、\`signedOn\`（\`YYYY-MM-DD\`）、\`files\`（库内相对路径字符串数组）、\`source\`、\`tags\`（字符串数组）；
-  - **写作素材（\`material\`）允许字段**：\`title\`、\`tags\`（字符串数组）、\`source\`、\`files\`（库内相对路径字符串数组）、\`sourceDocx\`（可选，须与 \`sourceRange\` 成对，指向库内存档的 \`files/.../*.docx\`）、\`sourceRange\`（可选，块区间如 \`p:N..t:M\`）；公司简介、方案段落、工艺说明、案例描述写入 \`body\`。凡从 \`.docx\` 候选保存为写作素材时，**务必保留**候选自带的 \`sourceDocx\` 与 \`sourceRange\`（仅在确认拆错块时手动微调区间，不得随意丢弃），以便后续编标时直接从原 \`.docx\` 跨文档无损克隆表格、样式、列表与图片。
+  - **证据记录（\`record\`）允许字段**：\`type\`（\`营业执照 | 资质证书 | 认证证书 | 许可证 | 人员证书 | 社保证明 | 业绩合同 | 验收证明 | 财务审计 | 纳税证明 | 信用证明 | 授权文件 | 其他\`）、\`title\`、\`number\`、\`holder\`（人员证书另填 \`employer\`）、\`issuedOn\`（\`YYYY-MM-DD\`）、\`validUntil\`（\`YYYY-MM-DD\` / \`长期\` / 明确写明时填 \`不适用\`）、\`client\`、\`projectName\`、\`amount\`、\`signedOn\`（\`YYYY-MM-DD\`）、\`files\`（库内相对路径字符串数组）、\`source\`、\`tags\`（字符串数组），**仅 \`create\` 时可按源文件标注设初始策略**：\`inclusion\`（\`always | on_demand\`）、\`applyWhen\`（最多 200 字；\`record\` 不支持 \`reuseMode: "verbatim"\`）；
+  - **写作素材（\`material\`）允许字段**：\`title\`、\`tags\`（字符串数组）、\`source\`、\`files\`（库内相对路径字符串数组）、\`sourceDocx\`（可选，须与 \`sourceRange\` 成对，指向库内存档的 \`files/.../*.docx\`）、\`sourceRange\`（可选，块区间如 \`p:N..t:M\`），**仅 \`create\` 时可按源文件标注设初始策略**：\`inclusion\`（\`always | on_demand\`）、\`reuseMode\`（\`verbatim | adapt\`）、\`applyWhen\`；公司简介、方案段落、工艺说明、案例描述写入 \`body\`。凡从 \`.docx\` 候选保存为写作素材时，**务必保留**候选自带的 \`sourceDocx\` 与 \`sourceRange\`（仅在确认拆错块时手动微调区间，不得随意丢弃），以便后续编标时直接从原 \`.docx\` 跨文档无损克隆表格、样式、列表与图片。
+- **自动识别源文件标记并映射初始策略（仅 \`create\` 时可设，宁缺毋滥）**：
+  - 用户喂入的 Word/PDF 母本里往往带有五花八门的标注（如「每次必放」「每次必须放」「每次投标都放」「必附」「直接套用」「原文照搬」「原样放入」「固定模板」「仅……时提供」「直接复制但需标黄修改」等），建档创建（\`action="create"\`）时必须读取这些标注，同时写入相应 \`tags\` 并映射初始策略：
+    - 源文件明确表达每次投标都必须放/必附（如「每次必放」「每次必须放」「每次投标都放」「必附」）：\`fields.inclusion = "always"\`；
+    - 源文件明确表达原样使用不改写（如「直接套用」「原文照搬」「原样放入」「固定格式/固定模板」且无须大段按项目改写）且 \`kind === "material"\`：\`fields.reuseMode = "verbatim"\`；若源文件同时写了「需标黄修改/按项目改写/待补」等改写要求，保留默认 \`adapt\` 并在 \`applyWhen\` 或正文提示复核；
+    - 源文件写明适用条件（如「防爆项目提供」「仅……时附带」）：写入 \`fields.applyWhen\`（一般 \`inclusion\` 仍保持默认 \`on_demand\` 除非同时写明每次必放）；
+    - **实在解析不出或未见明确标记时，一律省略策略字段（系统默认按需 \`on_demand\` / 可改写 \`adapt\`）**，切勿过度猜成 \`always\`；已有条目的策略调整或纠正均留给人在「知识库中心」拍板修改（\`update\` 禁止改策略）。
 - **以最新有效证照原图为准**：当历史文字表格（如旧企业基本情况表）与最新证照原图（如新版营业执照、基本存款账户信息）中的注册资本、成立日期、法定代表人、住所、开户行或经营范围存在冲突时，主体档案与证照记录必须以最新有效证照原图为准，并在正文注明与旧文字表的差异供人核实；营业执照的完整「经营范围」须一并转录入营业执照记录正文，方便后续编标引用。
 
 ### 4. 保存建档、挂载库内图片并批量清理候选（\`seal_kb_save\`）

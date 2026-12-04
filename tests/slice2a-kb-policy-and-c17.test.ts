@@ -185,15 +185,14 @@ test('slice2a kb: setPolicy preserves verified HMAC, blocks agent tampering, fil
     reuseMode: 'verbatim',
   });
 
-  // Agent cannot set policy fields via save or CLI
+  // Agent cannot change policy on existing entries or subject
   await assert.rejects(
     kb.save(vault.vaultId, {
-      action: 'create',
-      kind: 'material',
-      fields: { title: '非法策略', inclusion: 'always' },
-      body: 'text',
+      action: 'update',
+      kind: 'subject',
+      fields: { legalName: '非法', inclusion: 'always' },
     }),
-    /策略字段/,
+    /主体档案不支持知识库策略字段/,
   );
   await assert.rejects(
     runKnowledgeBase(host, [
@@ -263,6 +262,107 @@ test('slice2a kb: setPolicy preserves verified HMAC, blocks agent tampering, fil
 
   // Human can delete protected entries
   await kb.deleteEntry(vault.vaultId, 'material', mat.id, 'human');
+});
+
+test('slice2a kb: agent can set initial policy on create (normalized, tamper-proof on update)', async t => {
+  const { host } = await setupSandbox(t, 'slice2a-ai-create-policy');
+  const kb = new KnowledgeBase(host, knowledgeBasesRoot());
+  const vault = await kb.createVault({ vaultId: 'ai-policy-vault', name: 'AI初始策略库' });
+
+  const aiMat = await kb.save(vault.vaultId, {
+    action: 'create',
+    kind: 'material',
+    fields: {
+      title: 'AI识别模板',
+      inclusion: 'always',
+      reuseMode: 'verbatim',
+      applyWhen: '防爆供货必放',
+    },
+    body: '原样内容',
+  });
+  assert.deepEqual(entryPolicy(aiMat.fields), {
+    inclusion: 'always',
+    reuseMode: 'verbatim',
+    applyWhen: '防爆供货必放',
+  });
+  assert.equal(aiMat.verified, false);
+
+  const aiRec = await kb.save(vault.vaultId, {
+    action: 'create',
+    kind: 'record',
+    fields: { title: 'AI识别必放证书', type: '资质证书', inclusion: 'always', applyWhen: '每次投标必附' },
+    body: '',
+  });
+  assert.deepEqual(entryPolicy(aiRec.fields), {
+    inclusion: 'always',
+    reuseMode: 'adapt',
+    applyWhen: '每次投标必附',
+  });
+  assert.equal(aiRec.verified, false);
+
+  const aiNormalized = await kb.save(vault.vaultId, {
+    action: 'create',
+    kind: 'material',
+    fields: { title: '默认归一化', inclusion: 'on_demand', reuseMode: 'adapt', applyWhen: '  ' },
+    body: '普通按需',
+  });
+  assert.equal(aiNormalized.fields.inclusion, undefined);
+  assert.equal(aiNormalized.fields.reuseMode, undefined);
+  assert.equal(aiNormalized.fields.applyWhen, undefined);
+
+  await assert.rejects(
+    kb.save(vault.vaultId, {
+      action: 'create',
+      kind: 'record',
+      fields: { title: '非法证照照搬', reuseMode: 'verbatim' },
+      body: '',
+    }),
+    /证据记录不支持/,
+  );
+  await assert.rejects(
+    kb.save(vault.vaultId, {
+      action: 'create',
+      kind: 'material',
+      fields: { title: '非法值', inclusion: 'bad_value' as any },
+      body: 'text',
+    }),
+    /inclusion 必须为 always 或 on_demand/,
+  );
+  await assert.rejects(
+    kb.save(vault.vaultId, {
+      action: 'create',
+      kind: 'material',
+      fields: { title: '超长条件', applyWhen: '超'.repeat(201) },
+      body: 'text',
+    }),
+    /applyWhen 长度不能超过 200 字/,
+  );
+  await assert.rejects(
+    kb.save(vault.vaultId, {
+      action: 'update',
+      kind: 'record',
+      id: aiRec.id,
+      fields: { inclusion: 'on_demand' },
+    }),
+    /策略字段/,
+  );
+  await assert.rejects(
+    kb.save(vault.vaultId, {
+      action: 'update',
+      kind: 'material',
+      id: aiMat.id,
+      fields: { reuseMode: 'adapt' },
+    }),
+    /策略字段|原文照搬/,
+  );
+  await assert.rejects(
+    kb.save(vault.vaultId, {
+      action: 'delete',
+      kind: 'record',
+      id: aiRec.id,
+    }),
+    /必须放入/,
+  );
 });
 
 test('slice2a C17: enforces always entries across outline_first and direct mode, supports signed kb_exclude, and validates copy_from_kb verbatim rules', async t => {

@@ -90,9 +90,10 @@
 ## 九、写入权限
 
 - Agent 可以新建、修改、删除普通按需（`on_demand` + `adapt`）的记录与素材，可以附加文件，但：
-  - 不能设置 `verified`、`verifiedAt`、`verifiedFields`、内部 `__seal*` 字段，以及知识库策略字段 `inclusion`、`reuseMode`、`applyWhen`（策略字段只能由人在工作台通过 `KnowledgeBase.setPolicy` 设置）；携带这些字段的**任何**写入动作在执行前一律直接拒绝，不得改动文件或日志。
+  - 绝不能设置 `verified`、`verifiedAt`、`verifiedFields`、内部 `__seal*` 字段；携带这些字段的**任何**写入动作在执行前一律直接拒绝。
+  - **初始策略与后续锁定**：在 `create` 新建 `record` 或 `material` 时，Agent 可依据源文件标注显式传入初始策略字段 `inclusion`（`always | on_demand`）、`applyWhen`（及 `material` 专属 `reuseMode`: `verbatim | adapt`，缺省默认 `on_demand` / `adapt`，`record` 禁止 `verbatim`）；但条目一旦创建，**任何 `update` 写入均禁止修改或降级策略字段**（后续调整只能由人在工作台通过 `KnowledgeBase.setPolicy` / `batchSetPolicy` 完成）。
   - Agent 不能删除已标记为 `inclusion: "always"` 或 `reuseMode: "verbatim"` 的条目，也不能修改 `reuseMode: "verbatim"` 条目的内容、字段或附件。
-- 核实与策略设置只能由人在工作台完成。已核实的记录或字段发生实质内容变化后，核实状态自动清除；对记录执行未产生字段或正文变化的保存时，不得静默破坏已有的有效核实签名；人通过 `setPolicy` 切换策略字段不破坏已有核实 HMAC 签名。
+- 核实与后续策略调整只能由人在工作台完成。已核实的记录或字段发生实质内容变化后，核实状态自动清除；对记录执行未产生字段或正文变化的保存时，不得静默破坏已有的有效核实签名；人通过 `setPolicy` 切换策略字段不破坏已有核实 HMAC 签名。
 - 核实标记带有用 `SEAL_HOME/keys/` 中的密钥对记录内容指纹计算的 HMAC；直接改写文件伪造或被外部篡改的核实标记签名无效，一律视为未核实，并在体检（`health()` 与单条读取）中明确报告。
 - 每次写入都追加变更日志。
 - **工作台人工删除与资产回收（仅 owner 界面开放）**：
