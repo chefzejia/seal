@@ -1772,12 +1772,12 @@ export function createOutlineEditor(rt: ClientRuntime) {
                             { className: "seal-badge" },
                             t("outlineFilterExcluded"),
                           )
-                        : row.c17Issues.length > 0
-                          ? h(
-                              "span",
-                              { className: "seal-badge seal-badge-error" },
-                              `C17 (${row.c17Issues.length})`,
-                            )
+                          : row.c17Issues.length > 0
+                            ? h(
+                                "span",
+                                { className: "seal-badge seal-badge-error" },
+                                `${t("outlineBadgeGap")} (${row.c17Issues.length})`,
+                              )
                           : row.resolvedMaterialStatus === "missing"
                             ? h(
                                 "span",

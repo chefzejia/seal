@@ -131,7 +131,7 @@ test("buildAiContinuationSummary and isSessionBusy gate AI continuation banner a
   const summary = buildAiContinuationSummary(
     { C02: 1, C04: 3, C12: 5, C17: 2 },
     1,
-    { C02: "未处理的疑似空白", C12: "要求覆盖缺口", C17: "大纲一致性" },
+    { C02: "未填空白", C12: "未响应要求", C17: "章节与材料缺失" },
   );
   assert.ok(summary !== null);
   assert.equal(summary.total, 8);
@@ -140,9 +140,9 @@ test("buildAiContinuationSummary and isSessionBusy gate AI continuation banner a
     { code: "C12", count: 5 },
     { code: "C17", count: 2 },
   ]);
-  assert.match(summary.prompt, /未处理的疑似空白 1 项/);
-  assert.match(summary.prompt, /要求覆盖缺口 5 项/);
-  assert.match(summary.prompt, /大纲一致性 2 项/);
+  assert.match(summary.prompt, /未填空白 1 项/);
+  assert.match(summary.prompt, /未响应要求 5 项/);
+  assert.match(summary.prompt, /章节与材料缺失 2 项/);
   assert.doesNotMatch(summary.prompt, /seal_requirements|seal_doc_edit|seal_outline|C02|C12|C17/);
 
   assert.equal(isSessionBusy(undefined), false);

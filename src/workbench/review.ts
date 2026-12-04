@@ -457,13 +457,13 @@ const BUSY_SESSION_STATES = new Set([
 ]);
 
 const DEFAULT_AI_FIXABLE_LABELS: Record<AiFixableCheckCode, string> = {
-  C02: "未处理的疑似空白",
+  C02: "未填空白",
   C11: "日期异常",
-  C12: "要求覆盖缺口",
+  C12: "未响应要求",
   C13: "金额异常",
   C14: "要求引文有误",
   C16: "图片超出版面",
-  C17: "大纲一致性缺口",
+  C17: "章节与材料缺失",
 };
 
 /** Return true only when a host session entry clearly indicates active AI execution. */

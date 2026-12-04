@@ -149,7 +149,7 @@ export function createReviewViews(rt: ClientRuntime) {
                 action.busy || (row.code === "C02" && !reason.trim()),
               onClick: () => execute("review"),
             },
-            t("acknowledge"),
+            t(row.code === "C02" ? "confirmBlank" : "acknowledge"),
           ),
         row.actions.includes("modify") &&
           h("button", { onClick: beginEdit }, t("modify")),
@@ -170,15 +170,15 @@ export function createReviewViews(rt: ClientRuntime) {
               if (!asking && !request.trim()) {
                 if (row.code === "C17") {
                   setRequest(
-                    `请按已确认大纲核对并补齐${row.title ? `「${row.title}」` : "该大纲项"}（${row.reason}），完成后重新运行 seal_check。`,
+                    `请按已确认大纲核对并补齐${row.title ? `「${row.title}」` : "该章节"}（${row.reason}），补齐后再复查。`,
                   );
                 } else if (row.code === "C12") {
                   setRequest(
-                    `请核对要求 ${row.id}${row.value ? `（${row.value}）` : ""}：若草稿已有对应内容，请用 seal_requirements(action="patch") 回写响应位置；若尚未响应，请补写对应内容并回写响应位置，完成后重新运行 seal_check。`,
+                    `请核对这条招标要求${row.value ? `（${row.value}）` : ""}：若草稿已有对应内容，请补充标注响应位置；若尚未响应，请补写对应内容后再复查。`,
                   );
                 } else if (row.code === "C14") {
                   setRequest(
-                    `请核对要求 ${row.id} 的原文引文问题（${row.reason}），对照招标文件原文修正后重新运行 seal_check。`,
+                    `请核对这条要求的引文问题（${row.reason}），对照招标文件原文修正后再复查。`,
                   );
                 }
               }

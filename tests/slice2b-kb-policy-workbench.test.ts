@@ -185,7 +185,7 @@ test("slice2b view models: buildKnowledgeCatalog policy projection/filters, buil
   });
   assert.deepEqual(verbatimOnly.items.map((i) => i.id), ["m-verbatim"]);
 
-  assert.equal(kbFieldLabel("inclusion", "zh"), "默认放入策略");
+  assert.equal(kbFieldLabel("inclusion", "zh"), "默认是否附带");
   assert.equal(kbFieldLabel("reuseMode", "en"), "Reuse mode");
   assert.equal(kbFieldLabel("applyWhen", "en"), "Apply condition");
   assert.equal(

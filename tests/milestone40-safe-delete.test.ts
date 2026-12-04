@@ -651,15 +651,15 @@ test("workbench helpers, locale parity, and client safety invariants for safe de
 
   assert.equal(
     formatDeleteBatchNotice({ removedCandidates: 3, removedFiles: 2, preservedFiles: 0 }, "zh"),
-    "已删除此导入批次（清理 3 条切片、2 份副本）。",
+    "已删除此导入批次（清理 3 条待整理项、2 份副本）。",
   );
   assert.equal(
     formatDeleteBatchNotice({ removedCandidates: 3, removedFiles: 1, preservedFiles: 2 }, "zh"),
-    "已删除此导入批次（清理 3 条切片、1 份副本，保留 2 份已引用文件）。",
+    "已删除此导入批次（清理 3 条待整理项、1 份副本，保留 2 份已引用文件）。",
   );
   assert.equal(
     formatDeleteBatchNotice({ removedCandidates: 2, removedFiles: 0, preservedFiles: 1 }, "en"),
-    "Import batch deleted (2 slices, 0 copies removed, 1 referenced files preserved).",
+    "Import batch deleted (2 items, 0 copies removed, 1 referenced files preserved).",
   );
 
   const clientSource = await readDshClientSources();

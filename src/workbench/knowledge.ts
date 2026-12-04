@@ -450,7 +450,7 @@ const fieldLabels: Record<"zh" | "en", Readonly<Record<string, string>>> = {
     files: "原件与图片",
     sourceDocx: "原 Word 源文件",
     sourceRange: "原 Word 范围",
-    inclusion: "默认放入策略",
+    inclusion: "默认是否附带",
     reuseMode: "内容复用方式",
     applyWhen: "适用条件",
   },
@@ -672,13 +672,13 @@ export function formatDeleteBatchNotice(
       result.preservedFiles > 0
         ? `, ${result.preservedFiles} referenced files preserved`
         : "";
-    return `Import batch deleted (${result.removedCandidates} slices, ${result.removedFiles} copies removed${preserved}).`;
+    return `Import batch deleted (${result.removedCandidates} items, ${result.removedFiles} copies removed${preserved}).`;
   }
   const preserved =
     result.preservedFiles > 0
       ? `，保留 ${result.preservedFiles} 份已引用文件`
       : "";
-  return `已删除此导入批次（清理 ${result.removedCandidates} 条切片、${result.removedFiles} 份副本${preserved}）。`;
+  return `已删除此导入批次（清理 ${result.removedCandidates} 条待整理项、${result.removedFiles} 份副本${preserved}）。`;
 }
 
 export interface InlineDeleteState {
