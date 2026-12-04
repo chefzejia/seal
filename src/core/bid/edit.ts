@@ -60,10 +60,11 @@ export type ResolvedKbCopy =
       sourceDocxRel: string;
     };
 
-type PublicTextEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'mark_fact' | 'mark_pending_media' }>;
+type PublicTextEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'mark_fact' | 'mark_pending_media' | 'mark_pending' }>;
 type WordAgentEdit = (
   | PublicTextEdit
-  | { op: 'insert_image'; at: string; image: string; replaceText?: string; alignment?: ImageAlignment }
+  | (Extract<TextBatchEdit, { op: 'mark_pending' }> & { value?: string })
+  | { op: 'insert_image'; at: string; image: string; replaceText?: string; alignment?: ImageAlignment; position?: 'before' | 'after'; pageBreakBefore?: boolean }
   | { op: 'copy_from_kb'; at: string; position: 'before' | 'after'; kbId: string; mode?: 'auto' | 'docx' | 'markdown'; pageBreakBefore?: boolean }
 ) & { pending?: { category: PendingCategory; note: string }; thirdPartyHolder?: string };
 export type DismissHintsEdit =
@@ -91,7 +92,7 @@ function addressAfterEdits(address: string, edits: readonly WordAgentEdit[], xml
         if (editParts.length !== depth + 1 || !editParts.slice(0, depth).every((value, index) => value === parts[index])) continue;
         const anchor = resolveAddress(xml, edit.at), target = resolveAddress(xml, parts.slice(0, depth + 1).join('/'));
         if (anchor.kind === 'cell') continue;
-        if (!(anchor.start < target.start || anchor.start === target.start && (edit.op === 'insert' || edit.op === 'copy_from_kb') && edit.position === 'before')) continue;
+        if (!(anchor.start < target.start || anchor.start === target.start && edit.position === 'before')) continue;
         const blocks = insertionBlocks.get(edit) ?? [];
         adjustment += blocks.filter(block => match[1] === 'p' ? block.kind === 'paragraph' : block.kind === 'table').length;
       } else if (edit.op === 'delete' || edit.op === 'insert_rows') {
@@ -879,9 +880,17 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       }
     }
   }
+  const anchorInsertedBefore = new Set<string>();
+  const anchorInsertedAfter = new Set<string>();
+  const claimFirstAnchorInsert = (at: string, pos: 'before' | 'after'): boolean => {
+    const seen = pos === 'before' ? anchorInsertedBefore : anchorInsertedAfter;
+    if (seen.has(at)) return false;
+    seen.add(at);
+    return true;
+  };
   for (const operation of operations) {
     if (!operation || typeof operation !== 'object' || !['replace', 'set_cell', 'check', 'mark_pending', 'delete', 'insert_rows', 'insert', 'copy_from_kb', 'insert_image', 'insert_toc'].includes(operation.op) || typeof operation.at !== 'string') throw new Error('编辑操作无效或尚不支持');
-    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown', 'pageBreakBefore'], copy_from_kb: ['position', 'kbId', 'mode', 'pageBreakBefore'], insert_image: ['image', 'replaceText', 'alignment'], insert_toc: ['position', 'maxLevel'] };
+    const fields: Record<string, string[]> = { replace: ['find', 'blank', 'value'], set_cell: ['value'], check: ['option', 'checked'], mark_pending: ['find', 'blank', 'value'], delete: ['allowDeleteSectionBreak'], insert_rows: ['mode', 'rows'], insert: ['position', 'markdown', 'pageBreakBefore'], copy_from_kb: ['position', 'kbId', 'mode', 'pageBreakBefore'], insert_image: ['image', 'replaceText', 'alignment', 'position', 'pageBreakBefore'], insert_toc: ['position', 'maxLevel'] };
     if (Object.keys(operation).some(key => !['op', 'at', 'pending', 'thirdPartyHolder', ...fields[operation.op]].includes(key))) throw new Error('编辑操作包含不支持的参数');
     if (operation.op === 'insert_toc') {
       const validatedToc = validateInsertTocEdit(xml, operation);
@@ -893,10 +902,10 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       pushPrepared(operation, { op: 'insert_toc', ...validatedToc });
       continue;
     }
-    if ((operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.pageBreakBefore !== undefined && typeof operation.pageBreakBefore !== 'boolean') {
+    if ((operation.op === 'insert' || operation.op === 'copy_from_kb' || operation.op === 'insert_image') && operation.pageBreakBefore !== undefined && typeof operation.pageBreakBefore !== 'boolean') {
       throw new Error('pageBreakBefore 必须为布尔值');
     }
-    if ((operation.op === 'replace' || operation.op === 'set_cell') && typeof operation.value !== 'string' || operation.op === 'check' && (typeof operation.option !== 'string' || typeof operation.checked !== 'boolean') || operation.op === 'mark_pending' && !operation.pending || operation.op === 'insert_rows' && (!['after', 'replace'].includes(operation.mode) || !Array.isArray(operation.rows)) || operation.op === 'insert' && (!['after', 'before'].includes(operation.position) || typeof operation.markdown !== 'string') || operation.op === 'copy_from_kb' && (!['after', 'before'].includes(operation.position) || typeof operation.kbId !== 'string' || !operation.kbId.trim() || (operation.mode !== undefined && !['auto', 'docx', 'markdown'].includes(operation.mode)))) throw new Error('编辑操作参数无效');
+    if ((operation.op === 'replace' || operation.op === 'set_cell') && typeof operation.value !== 'string' || operation.op === 'check' && (typeof operation.option !== 'string' || typeof operation.checked !== 'boolean') || operation.op === 'mark_pending' && (!operation.pending || (operation.value !== undefined && (typeof operation.value !== 'string' || !operation.value.trim()))) || operation.op === 'insert_rows' && (!['after', 'replace'].includes(operation.mode) || !Array.isArray(operation.rows)) || operation.op === 'insert' && (!['after', 'before'].includes(operation.position) || typeof operation.markdown !== 'string') || operation.op === 'copy_from_kb' && (!['after', 'before'].includes(operation.position) || typeof operation.kbId !== 'string' || !operation.kbId.trim() || (operation.mode !== undefined && !['auto', 'docx', 'markdown'].includes(operation.mode)))) throw new Error('编辑操作参数无效');
     if (operation.op === 'copy_from_kb' && operation.thirdPartyHolder !== undefined) throw new Error('copy_from_kb 不支持 thirdPartyHolder（写作素材无持证主体）');
     if (operation.pending && (!['报价', '工期交期', '质保', '偏离', '承诺', '待核对', '其他'].includes(operation.pending.category) || typeof operation.pending.note !== 'string' || Object.keys(operation.pending).some(key => !['category', 'note'].includes(key)))) throw new Error('待定类别或说明无效');
     const element = resolveAddress(xml, operation.at);
@@ -915,8 +924,8 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     const unverifiedFact = hasFact && !verifiedReference;
     let reasons: ReturnType<typeof pendingReasons> = [];
     if (operation.op === 'replace' || operation.op === 'set_cell' || operation.op === 'check' || operation.op === 'mark_pending') {
-      const writeValue = operation.op === 'replace' || operation.op === 'set_cell' ? operation.value : '';
-      const verifiedRecordAmount = (operation.op === 'replace' || operation.op === 'set_cell') && !!textFact && writeValue === textFact.value
+      const writeValue = operation.op === 'replace' || operation.op === 'set_cell' || (operation.op === 'mark_pending' && typeof operation.value === 'string') ? operation.value : '';
+      const verifiedRecordAmount = (operation.op === 'replace' || operation.op === 'set_cell' || (operation.op === 'mark_pending' && typeof operation.value === 'string')) && !!textFact && writeValue === textFact.value
         ? isVerifiedHistoricalRecordAmount(writeValue, textFact.sources, textFact.spans)
         : false;
       reasons = pendingReasons({
@@ -950,7 +959,18 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       if (operation.alignment !== undefined && operation.alignment !== 'left' && operation.alignment !== 'center' && operation.alignment !== 'right') {
         throw new Error('alignment 必须为 left、center 或 right');
       }
-      if (mediaFact && ranges.some(range => range.startXml < element.end && element.end < range.endXml)) throw new Error('证据不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
+      if (operation.position !== undefined && operation.position !== 'before' && operation.position !== 'after') {
+        throw new Error('insert_image 的 position 必须为 before 或 after');
+      }
+      if ((operation.position === 'before' || operation.pageBreakBefore) && (element.kind === 'cell' || operation.replaceText !== undefined)) {
+        throw new Error('单元格内嵌图或使用 replaceText 时不支持 position: "before" 或 pageBreakBefore');
+      }
+      const imgPos = operation.position ?? 'after';
+      if (element.kind !== 'cell' && operation.replaceText === undefined) {
+        claimFirstAnchorInsert(operation.at, imgPos);
+      }
+      const insertPos = element.kind !== 'cell' && operation.position === 'before' ? element.start : element.end;
+      if (mediaFact && ranges.some(range => range.startXml < insertPos && insertPos < range.endXml)) throw new Error('证据不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
       if (reasons.length) inserted.set(operation, reasons);
       const holder = fact?.sources.find(source => source.media)?.thirdPartyHolder;
       const caption = holder === undefined ? '' : `持证方：${holder}`;
@@ -958,10 +978,10 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const label = caption;
       const visible = label ? label + '\n' : label;
       let block = label && operation.at.includes('/c:') ? '<w:tbl/>' : '<w:p/>';
-      if (label && isCellEdgeBlock(xml, operation.at, 'last')) block = terminateCellBlocks(block);
+      if (label && operation.position !== 'before' && isCellEdgeBlock(xml, operation.at, 'last')) block = terminateCellBlocks(block);
       insertionBlocks.set(operation, parseDocumentBody(`<w:document><w:body>${block}</w:body></w:document>`).blocks);
       let imageSeal: { name: string; id: number } | undefined;
-      if (isPending && !mediaFact && ranges.some(range => range.startXml < element.end && element.end < range.endXml)) {
+      if (isPending && !mediaFact && ranges.some(range => range.startXml < insertPos && insertPos < range.endXml)) {
         throw new Error('待定图片不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
       }
       if (mediaFact && fact) {
@@ -980,9 +1000,9 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         imagePending.add(operation);
       }
       if (!mediaFact && visible.length > 0) {
-        const pos = visibleOffsetBefore(xml, element.end);
+        const pos = visibleOffsetBefore(xml, insertPos);
         for (const range of ranges) {
-          if (range.startXml < element.end && element.end < range.endXml) {
+          if (range.startXml < insertPos && insertPos < range.endXml) {
             const localPos = pos - range.start;
             const fillId = range.name.slice('_Seal_P_'.length);
             nonVerifiedFactTouchedFills.add(fillId);
@@ -990,7 +1010,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
               start: localPos,
               end: localPos,
               length: visible.length,
-              xmlPos: element.end,
+              xmlPos: insertPos,
             });
           }
         }
@@ -1004,6 +1024,8 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
         pending: isPending,
         ...(operation.alignment !== undefined ? { alignment: operation.alignment } : {}),
         ...(operation.replaceText !== undefined ? { replaceText: operation.replaceText } : {}),
+        ...(operation.position !== undefined ? { position: operation.position } : {}),
+        ...(operation.pageBreakBefore !== undefined ? { pageBreakBefore: operation.pageBreakBefore } : {}),
         seal: imageSeal,
       });
       continue;
@@ -1043,9 +1065,10 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
           );
         }
       } else if (reasons.length) inserted.set(operation, reasons);
+      const firstAtAnchor = claimFirstAnchorInsert(operation.at, operation.position);
       const effectivePageBreakBefore =
         operation.pageBreakBefore === true &&
-        !shouldSuppressPageBreakAfterKeptHeading(xml, oldStylesXml, operation.at, operation.position);
+        (!firstAtAnchor || !shouldSuppressPageBreakAfterKeptHeading(xml, oldStylesXml, operation.at, operation.position));
       if (operation.op === 'copy_from_kb' && resolvedCopy!.mode === 'docx') {
         const copyId = sha256Hex(JSON.stringify([name, sha256Hex(old), input.operations.indexOf(operation), 'copy', ledger.kbCopies?.length ?? 0, copyIds.size])).slice(0, 24);
         copyIds.set(operation, copyId);
@@ -1181,14 +1204,36 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       });
       continue;
     }
-    const target = operation.op === 'replace' || operation.op === 'mark_pending' ? resolveTextTarget(xml, operation) : operation.op === 'check' ? resolveCheckTarget(xml, operation.at, operation.option) : { start: 0, end: 0, find: '' };
+    const isAutoEmptyCellMark =
+      operation.op === 'mark_pending' &&
+      operation.value !== undefined &&
+      operation.find === undefined &&
+      operation.blank === undefined &&
+      element.kind === 'cell' &&
+      editableText(element.xml).length === 0;
+    const target = isAutoEmptyCellMark
+      ? { start: 0, end: 0, find: '' }
+      : operation.op === 'replace' || operation.op === 'mark_pending'
+        ? resolveTextTarget(xml, operation)
+        : operation.op === 'check'
+          ? resolveCheckTarget(xml, operation.at, operation.option)
+          : { start: 0, end: 0, find: '' };
+    if (operation.op === 'mark_pending') {
+      if (operation.value !== undefined && target.start < target.end) {
+        throw new Error('非空文本标黄待定不需要 value，如需改写文字请用 replace');
+      }
+      if (target.start === target.end && operation.value === undefined) {
+        throw new Error('空提示没有可标记文字，请改用 set_cell(at, value, pending) 或在 mark_pending 中传入非空 value');
+      }
+    }
+    const isPendingEmptyFill = operation.op === 'mark_pending' && target.start === target.end && operation.value !== undefined;
     const offset = visibleOffsetBefore(xml, element.start), start = offset + target.start, end = offset + target.end;
     const related = ranges.map(range => ({ range, relation: rangeRelation(range, start, end) })).filter(item => item.relation !== 'disjoint');
     if (related.some(item => item.relation === 'partial')) throw new Error('编辑与 Seal 范围部分交叉；请整体替换该范围或只改范围内部');
     const contained = related.find(item => item.relation === 'inside')?.range;
     const existing = contained && initialPending.get(contained.name);
     const retainedFact = contained?.name.startsWith('_Seal_F_') ? contained : undefined;
-    const value = operation.op === 'mark_pending' ? target.find : operation.op === 'check' ? operation.checked ? '☑' : '□' : operation.value.replace(/\r\n/g, '\n');
+    const value = operation.op === 'mark_pending' && !isPendingEmptyFill ? target.find : operation.op === 'check' ? operation.checked ? '☑' : '□' : operation.value!.replace(/\r\n/g, '\n');
     let seal: { name: string; id: number } | undefined;
     let factFillId: string | undefined, factSealKind: 'fact' | 'pending' | undefined;
     let factToAdd: FactResolution | undefined = fact;
@@ -1206,7 +1251,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     if (existing) {
       let ownEdits: ReadonlySet<RangeEditEntry> | undefined;
       let localStart = 0;
-      if (operation.op !== 'mark_pending') {
+      if (operation.op !== 'mark_pending' || isPendingEmptyFill) {
         localStart = start - contained!.start;
         const localEnd = end - contained!.start;
         const edits = highlightEdits.get(existing) ?? [];
@@ -1242,7 +1287,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const retainedId = retainedFact.name.slice('_Seal_F_'.length);
       let ownEdits: ReadonlySet<RangeEditEntry> | undefined;
       let localStart = 0;
-      if (operation.op !== 'mark_pending') {
+      if (operation.op !== 'mark_pending' || isPendingEmptyFill) {
         localStart = start - contained!.start;
         const hunks = diffTextRangeEdits(localStart, target.find, value, element.start, factCoverage);
         ownEdits = recordRangeEdits(retainedId, hunks);
@@ -1285,8 +1330,8 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const first = covering.find(item => item.range.start <= start && item.range.end > start);
       const inherited = first ? first.previous.originalHighlights[start - first.range.start] : cellFill ? source ? sourceHighlight(source) : null : highlight(visibleRunProperties(element.xml)[target.start] ?? '');
       const originalHighlight = inherited;
-      const originalHighlights: Array<string | null> = operation.op === 'mark_pending' ? visibleRunProperties(element.xml).slice(target.start, target.end).map(highlight) : Array(value.length).fill(originalHighlight ?? null);
-      if (operation.op === 'mark_pending') for (const item of covering) {
+      const originalHighlights: Array<string | null> = operation.op === 'mark_pending' && !isPendingEmptyFill ? visibleRunProperties(element.xml).slice(target.start, target.end).map(highlight) : Array(value.length).fill(originalHighlight ?? null);
+      if (operation.op === 'mark_pending' && !isPendingEmptyFill) for (const item of covering) {
         const offset = item.range.start - start;
         originalHighlights.splice(offset, item.previous.originalHighlights.length, ...item.previous.originalHighlights);
       }
@@ -1305,11 +1350,11 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     }
     if (hasFact && factToAdd && factFillId && factSealKind) addFactFill(operation, factToAdd, factFillId, factSealKind, value);
     const yellow = !retainedFact && (reasons.length > 0 || !!existing);
-    const cellFill = operation.op === 'set_cell' || (operation.op === 'replace' && target.start === target.end);
+    const cellFill = operation.op === 'set_cell' || ((operation.op === 'replace' || isPendingEmptyFill) && target.start === target.end);
     const styleSource = !yellow && cellFill ? cellStyleSource(xml, operation.at) : undefined;
     const nativeHighlight = styleSource ? pendingCellNativeHighlight(styleSource, true) : undefined;
     if (operation.op === 'replace') pushPrepared(operation, { op: 'replace', at: operation.at, ...(operation.find !== undefined ? { find: operation.find } : { blank: operation.blank }), value, yellow, ...(nativeHighlight !== undefined ? { nativeHighlight } : {}), seal });
-    else if (operation.op === 'mark_pending') {
+    else if (operation.op === 'mark_pending' && !isPendingEmptyFill) {
       if (!retainedFact) pushPrepared(operation, { op: 'mark_pending', at: operation.at, ...(operation.find !== undefined ? { find: operation.find } : { blank: operation.blank }), seal });
     }
     else if (operation.op === 'check') pushPrepared(operation, { op: 'check', at: operation.at, option: operation.option, checked: operation.checked, yellow, seal });
@@ -1368,8 +1413,37 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     }
     const anchor = mappedAddress(operation.at), nodes = siblings(anchor), index = nodes.findIndex(node => node.address === anchor);
     if (index < 0) throw new Error('无法确定插入内容的新地址');
-    const count = insertionBlocks.get(operation)!.filter(block => block.kind === 'paragraph' || block.kind === 'table').length;
-    const start = (operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.position === 'before' ? index - count : index + 1, result = nodes.slice(start, start + count);
+    const blockCount = (op: Extract<WordAgentEdit, { op: 'insert' | 'copy_from_kb' | 'insert_image' }>) =>
+      (insertionBlocks.get(op) ?? []).filter(block => block.kind === 'paragraph' || block.kind === 'table').length;
+    const insertBucket = (op: Extract<WordAgentEdit, { op: 'insert' | 'copy_from_kb' | 'insert_image' }>): 'before' | 'inPlace' | 'after' =>
+      op.op === 'insert_image' && op.replaceText !== undefined
+        ? 'inPlace'
+        : op.position === 'before'
+          ? 'before'
+          : 'after';
+    const sameAnchorOps = operations.filter(
+      (item): item is Extract<WordAgentEdit, { op: 'insert' | 'copy_from_kb' | 'insert_image' }> =>
+        (item.op === 'insert' || item.op === 'copy_from_kb' || (item.op === 'insert_image' && resolveAddress(xml, item.at).kind !== 'cell')) &&
+        item.at === operation.at,
+    );
+    const beforeOps = sameAnchorOps.filter(item => insertBucket(item) === 'before');
+    const inPlaceOps = sameAnchorOps.filter(item => insertBucket(item) === 'inPlace');
+    const afterOps = sameAnchorOps.filter(item => insertBucket(item) === 'after');
+    const sumBlocks = (list: typeof sameAnchorOps) => list.reduce((sum, item) => sum + blockCount(item), 0);
+    const bucket = insertBucket(operation);
+    const count = blockCount(operation);
+    let start: number;
+    if (bucket === 'before') {
+      const k = beforeOps.indexOf(operation);
+      start = index - sumBlocks(beforeOps) + sumBlocks(beforeOps.slice(0, k));
+    } else if (bucket === 'inPlace') {
+      const k = inPlaceOps.indexOf(operation);
+      start = index + 1 + sumBlocks(inPlaceOps.slice(0, k));
+    } else {
+      const k = afterOps.indexOf(operation);
+      start = index + 1 + sumBlocks(inPlaceOps) + sumBlocks(afterOps.slice(0, k));
+    }
+    const result = nodes.slice(start, start + count);
     if (result.length !== count) throw new Error('无法确定全部插入内容的新地址');
     return result;
   };
@@ -1718,7 +1792,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
       const insertedChars = insertedParagraphs.reduce((sum, para) => sum + para.text.length, 0);
       if (insertedChars > 0) {
         const anchorEl = resolveAddress(xml, operation.at);
-        const insertXmlPos = (operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.position === 'before' ? anchorEl.start : anchorEl.end;
+        const insertXmlPos = anchorEl.kind !== 'cell' && (operation.op === 'insert' || operation.op === 'copy_from_kb' || operation.op === 'insert_image') && operation.position === 'before' ? anchorEl.start : anchorEl.end;
         recordRangeEdit(containingFact.fillId, {
           start: containingFact.offset,
           end: containingFact.offset,
@@ -1768,7 +1842,7 @@ export async function editBidDraft(input: { name: string; old: Uint8Array; base?
     }
     if (containing && insertedOriginals.length) {
       const anchorEl = resolveAddress(xml, operation.at);
-      const insertXmlPos = (operation.op === 'insert' || operation.op === 'copy_from_kb') && operation.position === 'before' ? anchorEl.start : anchorEl.end;
+      const insertXmlPos = anchorEl.kind !== 'cell' && (operation.op === 'insert' || operation.op === 'copy_from_kb' || operation.op === 'insert_image') && operation.position === 'before' ? anchorEl.start : anchorEl.end;
       recordRangeEdit(containing.item.id, {
         start: containing.offset,
         end: containing.offset,

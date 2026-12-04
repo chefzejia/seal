@@ -504,6 +504,7 @@ export function buildOutlineView(input: {
 function matchesOutlineFilter(
   row: OutlineRowView,
   filter: OutlineRowFilter,
+  hasDraftResponses = false,
 ): boolean {
   switch (filter) {
     case "all":
@@ -515,9 +516,10 @@ function matchesOutlineFilter(
     case "uncovered_req":
       return (
         row.included &&
-        (row.resolvedRequirements.some(
-          (req) => req.mustRespond && req.responses.length === 0,
-        ) ||
+        ((hasDraftResponses &&
+          row.resolvedRequirements.some(
+            (req) => req.mustRespond && req.responses.length === 0,
+          )) ||
           (row.kind === "authored" &&
             (!row.requirementIds || row.requirementIds.length === 0)))
       );
@@ -551,12 +553,15 @@ export function filterOutlineRows(
     return [...rows];
   }
 
+  const hasDraftResponses = rows.some((row) =>
+    row.resolvedRequirements.some((req) => req.responses.length > 0),
+  );
   const rowById = new Map(rows.map((row) => [row.id, row]));
   const visibleIds = new Set<string>();
 
   for (const row of rows) {
     if (volume && row.volume !== volume) continue;
-    if (!matchesOutlineFilter(row, filter)) continue;
+    if (!matchesOutlineFilter(row, filter, hasDraftResponses)) continue;
 
     if (query) {
       const haystack = [
@@ -677,9 +682,12 @@ export function outlineFilterCounts(
   rows: readonly OutlineRowView[],
   volume?: string,
 ): Record<OutlineRowFilter, number> {
+  const hasDraftResponses = rows.some((row) =>
+    row.resolvedRequirements.some((req) => req.responses.length > 0),
+  );
   const scoped = volume ? rows.filter((row) => row.volume === volume) : rows;
   const count = (filter: OutlineRowFilter) =>
-    scoped.filter((row) => matchesOutlineFilter(row, filter)).length;
+    scoped.filter((row) => matchesOutlineFilter(row, filter, hasDraftResponses)).length;
   return {
     all: scoped.length,
     missing_material: count("missing_material"),

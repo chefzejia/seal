@@ -46,6 +46,7 @@ function renderDocRead(_args: unknown, value: { json: string }) {
       );
     }
   } else {
+    let lastEmptyCellAddr: string | null = null;
     for (const item of data.items) {
       if (
         (item.kind === "table" ||
@@ -55,6 +56,22 @@ function renderDocRead(_args: unknown, value: { json: string }) {
       ) {
         continue;
       }
+      if (
+        lastEmptyCellAddr !== null &&
+        item.kind === "paragraph" &&
+        item.address === `${lastEmptyCellAddr}/p:${0}` &&
+        item.text === ""
+      ) {
+        lastEmptyCellAddr = null;
+        continue;
+      }
+      lastEmptyCellAddr =
+        item.editable &&
+        item.kind === "cell" &&
+        item.address !== null &&
+        item.text === "⟦0:⟧"
+          ? item.address
+          : null;
       const frag =
         !item.fragment.complete || item.fragment.offset > 0
           ? ` frag:${item.fragment.offset}..${item.fragment.offset + item.text.length}/${item.fragment.totalCharacters}`
@@ -156,8 +173,7 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           mode: {
             type: "string",
             enum: ["outline", "blocks", "search"],
-            required: true,
-            description: "读取模式：outline（目录与区间）、blocks（正文块）或 search（字面搜索）。",
+            description: "读取模式：outline（目录与区间）、blocks（正文块）或 search（字面搜索）；传入上一次返回的 next 整体作为 cursor 时可省略。",
           },
           from: {
             type: "string",
@@ -191,14 +207,15 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           },
           cursor: {
             type: "json",
-            description: "续读时原样传入上一次返回的 next.cursor（支持 JSON 对象或 JSON 字符串）。",
+            description:
+              "续读时可直接把上一次返回的 next 整体传入本参数，或同时保持原 mode/from/to/onlyHints/query/context 不变并传入 next.cursor（支持 JSON 对象或 JSON 字符串）。",
           },
         },
         output: readOutput,
         async execute(
           args: Common & {
             file: string;
-            mode: string;
+            mode?: string;
             from?: string;
             to?: string;
             onlyHints?: boolean;
@@ -211,26 +228,76 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
           exec,
         ) {
           const project = await root(ctx, args, exec);
-          const cursor =
+          const rawCursor =
             args.cursor !== undefined
               ? parseCursorInput(args.cursor)
               : undefined;
+          const nestedNext =
+            rawCursor &&
+            "cursor" in rawCursor &&
+            rawCursor.cursor &&
+            typeof rawCursor.cursor === "object" &&
+            !Array.isArray(rawCursor.cursor)
+              ? rawCursor
+              : undefined;
+          const cursor = nestedNext
+            ? (nestedNext.cursor as Record<string, unknown>)
+            : rawCursor;
+          const mode =
+            args.mode ??
+            (nestedNext && typeof nestedNext.mode === "string"
+              ? nestedNext.mode
+              : "");
+          const from =
+            args.from ??
+            (nestedNext && typeof nestedNext.from === "string"
+              ? nestedNext.from
+              : undefined);
+          const to =
+            args.to ??
+            (nestedNext && typeof nestedNext.to === "string"
+              ? nestedNext.to
+              : undefined);
+          const onlyHints =
+            args.onlyHints !== undefined
+              ? args.onlyHints
+              : nestedNext && typeof nestedNext.onlyHints === "boolean"
+                ? nestedNext.onlyHints
+                : undefined;
+          const query =
+            args.query ??
+            (nestedNext && typeof nestedNext.query === "string"
+              ? nestedNext.query
+              : undefined);
+          const limit =
+            args.limit ??
+            (nestedNext && typeof nestedNext.limit === "number"
+              ? nestedNext.limit
+              : undefined);
+          const maxChars =
+            args.maxChars ??
+            (nestedNext && typeof nestedNext.maxChars === "number"
+              ? nestedNext.maxChars
+              : undefined);
+          const context =
+            args.context ??
+            (nestedNext && typeof nestedNext.context === "number"
+              ? nestedNext.context
+              : undefined);
           return {
             json: JSON.stringify(
               await executeProjectCommand(host, {
                 action: "read",
                 project,
                 file: args.file,
-                mode: args.mode,
-                from: args.from,
-                to: args.to,
-                ...(args.onlyHints === undefined
-                  ? {}
-                  : { onlyHints: args.onlyHints }),
-                query: args.query,
-                limit: args.limit,
-                maxChars: args.maxChars,
-                context: args.context,
+                mode,
+                from,
+                to,
+                ...(onlyHints === undefined ? {} : { onlyHints }),
+                query,
+                limit,
+                maxChars,
+                context,
                 cursor,
               }),
             ),
@@ -303,7 +370,7 @@ export function registerProjectTools(ctx: ToolContext, host: HostPort): void {
             items: { type: "json" },
             required: true,
             description:
-              "编辑操作数组：replace(at, find|blank, value)、set_cell(at, value)、check(at, option, checked)、mark_pending(at, find|blank, pending)、insert_rows(at, mode: after|replace, rows)、insert(at, position: before|after, markdown, pageBreakBefore?, 图片可用 kb:<recordId>/<relPath>)、copy_from_kb(at, position: before|after, kbId, mode?: auto|docx|markdown, pageBreakBefore?，原文复制知识库写作素材：若素材关联 sourceDocx+sourceRange 且 mode 为 auto|docx 则无损克隆原 Word 块/样式/编号/表格/图片并做版面拟合，若含不受支持复杂对象时 fail-closed 报错或显式传 mode: markdown 回退)、insert_image(at, image，可用项目内路径或 kb:<recordId>/<relPath>，可选 replaceText 精确清除格内或段内占位提示文字后再插图、alignment: left|center|right)、insert_toc(at, position: before|after, maxLevel?: 1..6)、delete(at, allowDeleteSectionBreak?)、dismiss_hint(at, blank, reason)、dismiss_hints({ targets: [{ at, blanks? }], reason } | { from, to, reason })；可选 pending({ category, note }) 与 thirdPartyHolder。",
+              "编辑操作数组（支持同批次内对同一锚点 at 搭配 position: before|after 顺序连写多条 insert / insert_image / copy_from_kb）：replace(at, find|blank, value)、set_cell(at, value)、check(at, option, checked)、mark_pending(at, find|blank, value?, pending；空单元格可直接传 value 填值并标黄)、insert_rows(at, mode: after|replace, rows)、insert(at, position: before|after, markdown, pageBreakBefore?；Markdown 支持 <!-- pagebreak --> 分页与多张 ![说明](kb:<recordId>/<relPath>))、copy_from_kb(at, position: before|after, kbId, mode?: auto|docx|markdown, pageBreakBefore?)、insert_image(at, image | images | kbId, position?: before|after, pageBreakBefore?, replaceText?, alignment?: left|center|right；传 kbId 可一键按页顺序挂载整条知识库记录全部图片，传 images 可一次按序挂载多页图片)、insert_toc(at, position: before|after, maxLevel?: 1..6)、delete(at, allowDeleteSectionBreak?)、dismiss_hint(at, blank, reason)、dismiss_hints({ targets: [{ at, blanks? }], reason } | { from, to, reason })；可选 pending({ category, note }) 与 thirdPartyHolder。",
           },
         },
         output,

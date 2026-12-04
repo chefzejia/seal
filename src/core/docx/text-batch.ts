@@ -148,7 +148,7 @@ export type TextBatchEdit = (
   | { op: 'mark_fact'; at: string; span: { start: number; end: number }; seal: { name: string; id: number } }
   | { op: 'insert_rows'; at: string; mode: 'after' | 'replace'; rows: string[][]; yellow?: boolean; cellHighlights?: ReadonlyArray<string | null | undefined> }
   | { op: 'insert'; at: string; position: 'before' | 'after'; markdown: string; pageBreakBefore?: boolean; yellow?: boolean; compiledXml?: string; imageSeals?: Array<{ name: string; id: number } | undefined> }
-  | { op: 'insert_prepared_image'; at: string; drawing: string; imageLabel?: string; captioned?: boolean; pending?: boolean; widthTwips: number; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } }
+  | { op: 'insert_prepared_image'; at: string; drawing: string; imageLabel?: string; captioned?: boolean; pending?: boolean; widthTwips: number; alignment?: ImageAlignment; replaceText?: string; position?: 'before' | 'after'; pageBreakBefore?: boolean; seal?: { name: string; id: number } }
   | { op: 'delete'; at: string; allowDeleteSectionBreak?: boolean }
   | InsertTocEdit) & { seal?: { name: string; id: number } };
 
@@ -407,6 +407,15 @@ export function applyTextBatchWithMeta(
         if (requested.alignment !== undefined && !['left', 'center', 'right'].includes(requested.alignment)) {
           throw new Error('图片对齐方式必须为 left、center 或 right');
         }
+        if (requested.position !== undefined && !['before', 'after'].includes(requested.position)) {
+          throw new Error('图片插入位置必须为 before 或 after');
+        }
+        if (requested.pageBreakBefore !== undefined && typeof requested.pageBreakBefore !== 'boolean') {
+          throw new Error('pageBreakBefore 必须为布尔值');
+        }
+        if ((requested.position === 'before' || requested.pageBreakBefore) && (element.kind === 'cell' || requested.replaceText !== undefined)) {
+          throw new Error('单元格内嵌图或使用 replaceText 时不支持 position: "before" 或 pageBreakBefore');
+        }
         let replaceTarget: ResolvedImageReplaceTarget | undefined;
         if (requested.replaceText !== undefined) {
           replaceTarget = resolveImageReplaceTarget(documentXml, element, requested.at, requested.replaceText, ranges);
@@ -418,7 +427,9 @@ export function applyTextBatchWithMeta(
           ? element.start + replaceTarget.localEnd
           : element.kind === 'cell' && element.xml.endsWith('</w:tc>')
             ? element.end - '</w:tc>'.length
-            : element.end;
+            : requested.position === 'before'
+              ? element.start
+              : element.end;
         if (ranges.some(range => range.startXml < insertBoundaryXml && insertBoundaryXml < range.endXml)) {
           throw new Error('图片不能插入已有 Seal 范围内部；请插到该范围的首段之前或末段之后');
         }
@@ -442,7 +453,7 @@ export function applyTextBatchWithMeta(
       if (edit.op !== 'mark_pending' && edit.op !== 'mark_fact') assertXmlCharacters(edit.value);
       if (edit.op === 'set_cell') {
         if (element.kind !== 'cell') throw new Error(`set_cell 需要单元格地址：${edit.at}`);
-        if (editableText(element.xml).length) throw new Error(`单元格已有文字：${edit.at}`);
+        if (editableText(element.xml).length) throw new Error(`单元格已有文字，请改用 replace(at, find/blank, value)：${edit.at}`);
         nonTocPlanned.push({ ...element, index, edit, textStart: 0, textEnd: 0 });
         continue;
       }
@@ -454,7 +465,7 @@ export function applyTextBatchWithMeta(
         return { start, end, find: text.slice(start, end) };
       })() : resolveTextTarget(documentXml, edit);
       if (target.start === target.end) {
-        if (edit.op === 'mark_pending' || edit.op === 'mark_fact') throw new Error('空提示没有可标记文字，请先填写该单元格');
+        if (edit.op === 'mark_pending' || edit.op === 'mark_fact') throw new Error('空提示没有可标记文字，请改用 set_cell(at, value, pending) 或在 mark_pending 中传入非空 value');
         nonTocPlanned.push({ ...element, index, edit: { op: 'set_cell', at: edit.at, value: edit.value, yellow: edit.yellow, nativeHighlight: edit.nativeHighlight, seal: edit.seal }, textStart: 0, textEnd: 0 });
         continue;
       }
@@ -550,10 +561,51 @@ export function applyTextBatchWithMeta(
     groups.set(key, group);
   }
   const insertedBlocksByIndex = new Map<number, TopLevelBlock[]>();
+  const singleInPlaceOps = new Set(['set_cell', 'insert_rows', 'insert_prepared_image', 'mark_pending_media']);
+  const buildPreparedImageParagraph = (
+    item: Planned,
+    allowTerminalCellBreak: boolean,
+  ): string => {
+    if (item.edit.op !== 'insert_prepared_image') throw new Error('内部图片插入操作无效');
+    const atomic = !!item.edit.imageLabel || item.edit.captioned;
+    const alignment = item.edit.alignment ?? 'left';
+    const picture = imageParagraph(item.edit.drawing, item.edit.imageLabel, item.edit.pending, item.edit.seal, atomic, alignment);
+    let paragraph = atomic && item.edit.at.includes('/c:') ? captionedCellImage(picture, item.edit.widthTwips) : picture;
+    if (item.edit.pageBreakBefore) paragraph = injectPageBreakBefore(paragraph);
+    if (allowTerminalCellBreak && atomic && (item.kind === 'cell' || isCellEdgeBlock(documentXml, item.edit.at, 'last'))) {
+      paragraph = terminateCellBlocks(paragraph);
+    }
+    return paragraph;
+  };
   const replacements = [...groups.values()].map(group => {
     const first = group[0];
-    if (group.length > 1 && group.some(item => item.edit.op === 'set_cell' || item.edit.op === 'delete' || item.edit.op === 'insert_rows' || item.edit.op === 'insert' || item.edit.op === 'insert_prepared_image' || item.edit.op === 'mark_pending_media')) throw operationError(first.index, new Error('同一编辑区域不能重复设置、复制、插入或删除'));
-    const ordered = [...group].sort((a, b) => b.textStart - a.textStart);
+    const beforeInserts: Planned[] = [];
+    const afterInserts: Planned[] = [];
+    const cellAppendImages: Planned[] = [];
+    const inPlace: Planned[] = [];
+    for (const item of group) {
+      if (item.edit.op === 'insert') {
+        if (item.edit.position === 'before') beforeInserts.push(item);
+        else afterInserts.push(item);
+      } else if (item.edit.op === 'insert_prepared_image' && !imageReplaceTargets.has(item.index)) {
+        if (item.kind === 'cell') cellAppendImages.push(item);
+        else if (item.edit.position === 'before') beforeInserts.push(item);
+        else afterInserts.push(item);
+      } else {
+        inPlace.push(item);
+      }
+    }
+    const hasDelete = inPlace.some(item => item.edit.op === 'delete');
+    const hasInsertRows = inPlace.some(item => item.edit.op === 'insert_rows');
+    if (
+      (hasDelete && group.length > 1) ||
+      (inPlace.length > 1 && inPlace.some(item => singleInPlaceOps.has(item.edit.op))) ||
+      (cellAppendImages.length > 0 && inPlace.length > 0) ||
+      (hasInsertRows && (beforeInserts.length > 0 || afterInserts.length > 0))
+    ) {
+      throw operationError(first.index, new Error('同一编辑区域不能重复设置、复制、插入或删除'));
+    }
+    const ordered = [...inPlace].sort((a, b) => b.textStart - a.textStart);
     for (let i = 1; i < ordered.length; i++) {
       if (ordered[i].textEnd > ordered[i - 1].textStart) throw operationError(ordered[i].index, new Error('同一批次中的文本范围重叠'));
     }
@@ -563,47 +615,31 @@ export function applyTextBatchWithMeta(
         if (item.edit.op === 'delete') {
           xml = '';
         } else if (item.edit.op === 'insert_prepared_image') {
+          const replaceTarget = imageReplaceTargets.get(item.index)!;
           const atomic = !!item.edit.imageLabel || item.edit.captioned;
           const alignment = item.edit.alignment ?? 'left';
           const picture = imageParagraph(item.edit.drawing, item.edit.imageLabel, item.edit.pending, item.edit.seal, atomic, alignment);
           let paragraph = atomic && item.edit.at.includes('/c:') ? captionedCellImage(picture, item.edit.widthTwips) : picture;
-          const replaceTarget = imageReplaceTargets.get(item.index);
-          if (replaceTarget) {
-            const updatedPara = replaceVisibleRange(
-              replaceTarget.xml,
-              replaceTarget.matchStart,
-              replaceTarget.matchEnd,
-              '',
-              false,
-              '',
-              new Set(ranges.map(range => range.bookmarkId)),
-            );
-            const needCellTerminator =
-              item.kind === 'cell'
-                ? replaceTarget.isLastCellBlock || replaceTarget.nextSiblingIsTable
-                : isCellEdgeBlock(documentXml, item.edit.at, 'last') || replaceTarget.nextSiblingIsTable;
-            if (atomic && needCellTerminator) paragraph = terminateCellBlocks(paragraph);
-            if (item.kind === 'paragraph') {
-              insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${paragraph}</w:body></w:document>`).blocks);
-              xml = updatedPara + paragraph;
-            } else {
-              xml = xml.slice(0, replaceTarget.localStart) + updatedPara + paragraph + xml.slice(replaceTarget.localEnd);
-            }
+          const updatedPara = replaceVisibleRange(
+            replaceTarget.xml,
+            replaceTarget.matchStart,
+            replaceTarget.matchEnd,
+            '',
+            false,
+            '',
+            new Set(ranges.map(range => range.bookmarkId)),
+          );
+          const needCellTerminator =
+            item.kind === 'cell'
+              ? replaceTarget.isLastCellBlock || replaceTarget.nextSiblingIsTable
+              : isCellEdgeBlock(documentXml, item.edit.at, 'last') || replaceTarget.nextSiblingIsTable;
+          if (atomic && needCellTerminator) paragraph = terminateCellBlocks(paragraph);
+          if (item.kind === 'paragraph') {
+            insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${paragraph}</w:body></w:document>`).blocks);
+            xml = updatedPara + paragraph;
           } else {
-            if (atomic && (item.kind === 'cell' || isCellEdgeBlock(documentXml, item.edit.at, 'last'))) paragraph = terminateCellBlocks(paragraph);
-            if (item.kind !== 'cell') {
-              insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${paragraph}</w:body></w:document>`).blocks);
-              xml += paragraph;
-            } else if (/<\/w:tc>$/.test(xml)) xml = xml.replace(/<\/w:tc>$/, `${paragraph}</w:tc>`);
-            else if (/^<w:tc\b[^>]*\/>$/.test(xml)) xml = xml.replace(/\/>$/, `>${paragraph}</w:tc>`);
-            else throw new Error('无法插入图片到该单元格');
+            xml = xml.slice(0, replaceTarget.localStart) + updatedPara + paragraph + xml.slice(replaceTarget.localEnd);
           }
-        } else if (item.edit.op === 'insert') {
-          const point = item.edit.position === 'before' ? item.start : item.end;
-          let content = item.edit.compiledXml ?? markdownBlocks(item.edit.markdown, { paragraphProperties: sanitizeInsertedBodyParagraphPr(extractFirstParagraphPr(item.xml)), headingStyles: options.headingStyles, yellow: item.edit.yellow, widthTwips: layoutBox(documentXml, point).width / 635 }).xml;
-          if (!item.edit.compiledXml && item.edit.pageBreakBefore) content = injectPageBreakBefore(content);
-          insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${content}</w:body></w:document>`).blocks);
-          xml = item.edit.position === 'before' ? content + xml : xml + content;
         } else if (item.edit.op === 'insert_rows') {
           const copies = buildRowCopies(documentXml, item.edit.at, item.edit.rows, !!item.edit.yellow, identities, item.edit.cellHighlights, item.edit.mode, options.stylesXml);
           xml = item.edit.mode === 'after' ? xml + copies : copies;
@@ -624,7 +660,7 @@ export function applyTextBatchWithMeta(
           xml = `${xml.slice(0, contentStart)}<w:bookmarkStart w:id="${seal.id}" w:name="${escapeXml(seal.name)}"/>${xml.slice(contentStart, pEl.closeStart)}<w:bookmarkEnd w:id="${seal.id}"/>${xml.slice(pEl.closeStart)}`;
         } else if (item.edit.op === 'mark_fact') {
           xml = wrapVisibleRange(xml, item.textStart, item.textEnd, item.edit.seal.name, item.edit.seal.id);
-        } else {
+        } else if (item.edit.op === 'set_cell') {
           const source = cellStyleSource(documentXml, item.edit.at);
           let properties = source ? firstVisibleRunProperties(resolveAddress(documentXml, source).xml) : '';
           if (item.edit.yellow) properties = injectHighlightYellow(properties);
@@ -635,6 +671,39 @@ export function applyTextBatchWithMeta(
         }
       } catch (error) { throw operationError(item.index, error); }
     }
+    if (cellAppendImages.length > 0) {
+      let appended = '';
+      for (const [k, item] of cellAppendImages.entries()) {
+        try {
+          appended += buildPreparedImageParagraph(item, k === cellAppendImages.length - 1);
+        } catch (error) { throw operationError(item.index, error); }
+      }
+      if (/<\/w:tc>$/.test(xml)) xml = xml.replace(/<\/w:tc>$/, `${appended}</w:tc>`);
+      else if (/^<w:tc\b[^>]*\/>$/.test(xml)) xml = xml.replace(/\/>$/, `>${appended}</w:tc>`);
+      else throw operationError(cellAppendImages[0].index, new Error('无法插入图片到该单元格'));
+    }
+    const buildInsertionChunk = (items: Planned[], dir: 'before' | 'after') => {
+      let chunk = '';
+      for (const [k, item] of items.entries()) {
+        try {
+          if (item.edit.op === 'insert') {
+            const point = item.edit.position === 'before' ? item.start : item.end;
+            let content = item.edit.compiledXml ?? markdownBlocks(item.edit.markdown, { paragraphProperties: sanitizeInsertedBodyParagraphPr(extractFirstParagraphPr(first.xml)), headingStyles: options.headingStyles, yellow: item.edit.yellow, widthTwips: layoutBox(documentXml, point).width / 635 }).xml;
+            if (!item.edit.compiledXml && item.edit.pageBreakBefore) content = injectPageBreakBefore(content);
+            insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${content}</w:body></w:document>`).blocks);
+            chunk += content;
+          } else {
+            const paragraph = buildPreparedImageParagraph(item, dir === 'after' && k === items.length - 1);
+            insertedBlocksByIndex.set(item.index, parseDocumentBody(`<w:document><w:body>${paragraph}</w:body></w:document>`).blocks);
+            chunk += paragraph;
+          }
+        } catch (error) { throw operationError(item.index, error); }
+      }
+      return chunk;
+    };
+    const beforeXml = buildInsertionChunk(beforeInserts, 'before');
+    const afterXml = buildInsertionChunk(afterInserts, 'after');
+    xml = beforeXml + xml + afterXml;
     return { start: first.start, end: first.end, xml, index: first.index };
   }).sort((a, b) => b.start - a.start);
   for (let i = 1; i < replacements.length; i++) {
@@ -679,7 +748,7 @@ export function applyTextBatchWithMeta(
         const kinds = (insertedBlocksByIndex.get(item.index) ?? [])
           .filter(b => b.kind === 'paragraph' || b.kind === 'table')
           .map(b => (b.kind === 'paragraph' ? 'p' : 'tbl') as 'p' | 'tbl');
-        appendKinds(afterInsertedKinds, item.start, kinds);
+        appendKinds(item.edit.position === 'before' && !imageReplaceTargets.has(item.index) ? beforeInsertedKinds : afterInsertedKinds, item.start, kinds);
       }
     }
     for (const toc of tocEdits) {
@@ -779,7 +848,7 @@ export function applyTextBatchWithMeta(
             delta += blocks.filter(b => b.kind === (kindChar === 'p' ? 'paragraph' : 'table')).length;
           }
         } else if (item.edit.op === 'insert_prepared_image' && /^[pt]:\d+$/.test(item.edit.at)) {
-          if (item.start < target.start) {
+          if (item.start < target.start || (item.start === target.start && !imageReplaceTargets.has(item.index) && item.edit.position === 'before')) {
             const blocks = insertedBlocksByIndex.get(item.index) ?? [];
             delta += blocks.filter(b => b.kind === (kindChar === 'p' ? 'paragraph' : 'table')).length;
           }
@@ -790,18 +859,46 @@ export function applyTextBatchWithMeta(
 
     const intermediateBody = parseDocumentBody(output).blocks.filter(b => b.kind === 'paragraph' || b.kind === 'table');
     const intermediateAddr = (b: TopLevelBlock) => `${b.kind === 'paragraph' ? 'p' : 't'}:${b.index}`;
+    const topLevelGrouped = new Map<string, { before: Planned[]; inPlace: Planned[]; after: Planned[] }>();
     for (const item of nonTocPlanned) {
       if ((item.edit.op === 'insert' || (item.edit.op === 'insert_prepared_image' && item.kind !== 'cell')) && /^[pt]:\d+$/.test(item.edit.at)) {
-        const anchorAddr = mapTopLevelAddressAfterNonToc(item.edit.at);
-        const anchorPos = intermediateBody.findIndex(b => intermediateAddr(b) === anchorAddr);
-        const count = (insertedBlocksByIndex.get(item.index) ?? []).filter(b => b.kind === 'paragraph' || b.kind === 'table').length;
-        if (anchorPos >= 0) {
-          const startPos = item.edit.op === 'insert' && item.edit.position === 'before' ? anchorPos - count : anchorPos + 1;
-          nonTocInsertedAddresses.set(
-            item.index,
-            intermediateBody.slice(startPos, startPos + count).map(intermediateAddr),
-          );
+        const entry = topLevelGrouped.get(item.edit.at) ?? { before: [], inPlace: [], after: [] };
+        if (item.edit.op === 'insert') {
+          if (item.edit.position === 'before') entry.before.push(item);
+          else entry.after.push(item);
+        } else if (imageReplaceTargets.has(item.index)) {
+          entry.inPlace.push(item);
+        } else if (item.edit.position === 'before') {
+          entry.before.push(item);
+        } else {
+          entry.after.push(item);
         }
+        topLevelGrouped.set(item.edit.at, entry);
+      }
+    }
+    const blockCount = (item: Planned) =>
+      (insertedBlocksByIndex.get(item.index) ?? []).filter(b => b.kind === 'paragraph' || b.kind === 'table').length;
+    for (const [at, bucket] of topLevelGrouped) {
+      const anchorAddr = mapTopLevelAddressAfterNonToc(at);
+      const anchorPos = intermediateBody.findIndex(b => intermediateAddr(b) === anchorAddr);
+      if (anchorPos < 0) continue;
+      const beforeTotal = bucket.before.reduce((sum, item) => sum + blockCount(item), 0);
+      let cursor = anchorPos - beforeTotal;
+      for (const item of bucket.before) {
+        const count = blockCount(item);
+        nonTocInsertedAddresses.set(item.index, intermediateBody.slice(cursor, cursor + count).map(intermediateAddr));
+        cursor += count;
+      }
+      cursor = anchorPos + 1;
+      for (const item of bucket.inPlace) {
+        const count = blockCount(item);
+        nonTocInsertedAddresses.set(item.index, intermediateBody.slice(cursor, cursor + count).map(intermediateAddr));
+        cursor += count;
+      }
+      for (const item of bucket.after) {
+        const count = blockCount(item);
+        nonTocInsertedAddresses.set(item.index, intermediateBody.slice(cursor, cursor + count).map(intermediateAddr));
+        cursor += count;
       }
     }
 

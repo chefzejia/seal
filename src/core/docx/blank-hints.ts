@@ -11,7 +11,7 @@ export function detectBlankHints(address: string, text: string): BlankHint[] {
   const patterns: Array<[BlankHint['kind'], RegExp]> = [
     ['attachment', /【提供[^】]+】|[（(]格式自拟[）)]/g],
     ['underline', /[_＿]{2,}/g],
-    ['bracket', /[（(\[【]\s*[）)\]】]|[（(\[【](?:请填写[^）)\]】]*|[^（）()\[\]【】]{1,24}(?:名称|金额|日期|编号))[）)\]】]/g],
+    ['bracket', /[（(\[【]\s*[）)\]】]|[（(\[【](?:请填写[^）)\]】]*|[^（）()\[\]【】]{1,24}(?:名\s*称|金\s*额|日\s*期|编\s*号))[）)\]】]/g],
     ['date', /(?:^|[^\d])\s*年\s*月\s*日/g],
     ['placeholder', /(?:XX|xx|××)/g],
     ['checkbox', /[□☐☑■√]/g],

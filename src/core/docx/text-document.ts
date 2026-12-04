@@ -17,7 +17,7 @@ import type { TypographySpec } from './typography.js';
 
 export type DocumentEdit = Exclude<TextBatchEdit, { op: 'insert_prepared_image' | 'insert' }> |
   (Extract<TextBatchEdit, { op: 'insert' }> & { images?: Uint8Array[]; imageSeals?: Array<{ name: string; id: number } | undefined>; imageCaptions?: Array<string | undefined>; markdownLiterals?: ReadonlyMap<string, string>; copySeal?: { name: string; id: number } }) |
-  { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; alignment?: ImageAlignment; replaceText?: string; seal?: { name: string; id: number } } |
+  { op: 'insert_image'; at: string; image: Uint8Array; imageLabel?: string; captioned?: boolean; pending?: boolean; alignment?: ImageAlignment; replaceText?: string; position?: 'before' | 'after'; pageBreakBefore?: boolean; seal?: { name: string; id: number } } |
   { op: 'import_docx_blocks'; at: string; position: 'before' | 'after'; sourceDocx: Uint8Array; sourceRange: { from: string; to: string }; pageBreakBefore?: boolean; copySeal?: { name: string; id: number } };
 
 /** Apply text operations in memory and return bytes + TOC metadata only after package structure validates. */
@@ -50,13 +50,30 @@ export async function editTextDocumentWithMeta(
     }
   }
   let extraXmlScratch = '';
+  const anchorInsertedBefore = new Set<string>();
+  const anchorInsertedAfter = new Set<string>();
+  const claimFirstAnchorInsert = (at: string, pos: 'before' | 'after'): boolean => {
+    const seen = pos === 'before' ? anchorInsertedBefore : anchorInsertedAfter;
+    if (seen.has(at)) return false;
+    seen.add(at);
+    return true;
+  };
   const stylesXml = styles ? new TextDecoder('utf-8', { fatal: true }).decode(styles) : '';
   const headingMap = usableHeadingStyles(stylesXml);
   for (const edit of edits) {
     if (edit.op === 'insert_image') {
       const target = resolveAddress(document, edit.at);
       if (!['paragraph', 'table', 'cell'].includes(target.kind)) throw new Error('图片位置必须是段落、表格或单元格');
-      const position = target.kind === 'cell' ? target.start + 1 : target.end;
+      const imgPos = edit.position ?? 'after';
+      const firstAtAnchor = edit.replaceText === undefined && target.kind !== 'cell'
+        ? claimFirstAnchorInsert(edit.at, imgPos)
+        : false;
+      const effectivePageBreakBefore =
+        edit.pageBreakBefore === true &&
+        target.kind !== 'cell' &&
+        edit.replaceText === undefined &&
+        (!firstAtAnchor || !shouldSuppressPageBreakAfterKeptHeading(document, stylesXml, edit.at, imgPos));
+      const position = target.kind === 'cell' ? target.start + 1 : imgPos === 'before' ? target.start : target.end;
       const options = { caption: edit.imageLabel, stylesXml, paragraph: false };
       const drawing = await prepareImage(parts, document + drawings.join('') + extraXmlScratch, edit.image);
       drawings.push(drawing);
@@ -70,13 +87,16 @@ export async function editTextDocumentWithMeta(
         pending: edit.pending,
         ...(alignment !== undefined ? { alignment } : {}),
         ...(edit.replaceText !== undefined ? { replaceText: edit.replaceText } : {}),
+        ...(edit.position !== undefined ? { position: edit.position } : {}),
+        ...(edit.pageBreakBefore !== undefined ? { pageBreakBefore: effectivePageBreakBefore } : {}),
         seal: edit.seal,
         widthTwips: layoutBox(document, position, options).width / 635,
       });
     } else if (edit.op === 'import_docx_blocks') {
+      const firstAtAnchor = claimFirstAnchorInsert(edit.at, edit.position);
       const effectivePageBreakBefore =
         edit.pageBreakBefore === true &&
-        !shouldSuppressPageBreakAfterKeptHeading(document, stylesXml, edit.at, edit.position);
+        (!firstAtAnchor || !shouldSuppressPageBreakAfterKeptHeading(document, stylesXml, edit.at, edit.position));
       const editIndex = prepared.length;
       const imported = await importDocxBlocks({
         targetParts: parts,
@@ -100,9 +120,10 @@ export async function editTextDocumentWithMeta(
         compiledXml: imported.compiledXml,
       });
     } else if (edit.op === 'insert') {
+      const firstAtAnchor = claimFirstAnchorInsert(edit.at, edit.position);
       const effectivePageBreakBefore =
         edit.pageBreakBefore === true &&
-        !shouldSuppressPageBreakAfterKeptHeading(document, stylesXml, edit.at, edit.position);
+        (!firstAtAnchor || !shouldSuppressPageBreakAfterKeptHeading(document, stylesXml, edit.at, edit.position));
       const parsed = markdownImageTokens(edit.markdown);
       if (parsed.images.length !== (edit.images?.length ?? 0)) throw new Error('Markdown 图片文件未完整提供');
       const anchor = resolveAddress(document, edit.at);

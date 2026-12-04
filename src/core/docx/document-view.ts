@@ -43,6 +43,7 @@ export function viewBlankHints(address: string, text: string, paragraphXml = '',
   if (emptyCell) hints.push({ id: '', start: 0, end: 0, text: '', kind: 'emptyCell' });
   if (paragraphXml) {
     const elements = xmlElements(paragraphXml);
+    const pendingUnderlines: Array<{ start: number; end: number; text: string }> = [];
     let offset = 0;
     for (const [index, element] of elements.entries()) {
       if (element.name !== 'w:r') continue;
@@ -57,9 +58,21 @@ export function viewBlankHints(address: string, text: string, paragraphXml = '',
       const underlined = property >= 0 && elements.some(candidate => candidate.parent === property && candidate.name === 'w:u' && !/\bw:val\s*=\s*["'](?:none|0|false|off)["']/.test(paragraphXml.slice(candidate.start, candidate.end)));
       if (underlined) for (const match of value.matchAll(/[ \t\u3000]+/g)) {
         const start = offset + match.index, end = start + match[0].length;
-        if (!hints.some(hint => start < hint.end && end > hint.start)) hints.push({ id: '', start, end, text: match[0], kind: 'underlinedSpace' });
+        if (match[0] === ' ' && /\p{Script=Han}/u.test(text[start - 1] ?? '') && /\p{Script=Han}/u.test(text[end] ?? '')) continue;
+        const prev = pendingUnderlines[pendingUnderlines.length - 1];
+        if (prev && prev.end === start) {
+          prev.end = end;
+          prev.text += match[0];
+        } else {
+          pendingUnderlines.push({ start, end, text: match[0] });
+        }
       }
       offset += value.length;
+    }
+    for (const span of pendingUnderlines) {
+      if (!hints.some(hint => span.start < hint.end && span.end > hint.start)) {
+        hints.push({ id: '', start: span.start, end: span.end, text: span.text, kind: 'underlinedSpace' });
+      }
     }
   }
   return hints.sort((a, b) => a.start - b.start || b.end - a.end).map((hint, index) => ({ ...hint, id: `${address}#${index}` }));

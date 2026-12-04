@@ -1528,8 +1528,9 @@ export class KnowledgeBase {
       throw new Error('reuseMode 筛选值必须为 verbatim 或 adapt');
     }
     const entryFiles = await this.listEntryFiles(vaultId, ['record', 'material']);
-    const results: Array<{ id: string; kind: KbKind; title: string; fields: KbFields; policy: KbPolicy; snippet: string; validity?: string }> = [];
-    for (const { kind, id } of entryFiles) {
+    const tokens = query ? query.split(/\s+/).filter(Boolean) : [];
+    const scored: Array<{ score: number; order: number; item: { id: string; kind: KbKind; title: string; fields: KbFields; policy: KbPolicy; snippet: string; validity?: string } }> = [];
+    for (const [order, { kind, id }] of entryFiles.entries()) {
       const entry = await this.get(vaultId, kind, id);
       const policy = entryPolicy(entry.fields);
       if (input.inclusion !== undefined && policy.inclusion !== input.inclusion) continue;
@@ -1539,14 +1540,44 @@ export class KnowledgeBase {
       if (input.tags?.some(tag => !tags.includes(tag))) continue;
       const text = `${Object.entries(entry.fields).flatMap(([key, value]) => [key, ...(Array.isArray(value) ? value : [String(value)])]).join(' ')} ${entry.body}`;
       const lower = text.toLocaleLowerCase('zh-CN');
-      if (query && !lower.includes(query) && ![...query].some(character => lower.includes(character))) continue;
+      const title = String(entry.fields.title ?? entry.fields.legalName ?? id);
+      const titleLower = title.toLocaleLowerCase('zh-CN');
+      const tagsLower = tags.join(' ').toLocaleLowerCase('zh-CN');
+      const matchedFull = query ? lower.includes(query) : false;
+      const matchedTokens = query ? tokens.filter(token => lower.includes(token)) : [];
+      if (query && !matchedFull && matchedTokens.length === 0) continue;
       const validity = kind === 'record' && input.referenceDate ? recordValidity(entry, input.referenceDate) : undefined;
       if (input.validity !== undefined && validity !== input.validity) continue;
-      const at = query ? lower.indexOf(query) : -1;
-      const snippet = at < 0 ? text.slice(0, 180) : text.slice(Math.max(0, at - 60), at + query.length + 100);
-      results.push({ id, kind, title: String(entry.fields.title ?? entry.fields.legalName ?? id), fields: entry.fields, policy, snippet, ...(validity ? { validity } : {}) });
-      if (results.length >= limit) break;
+      let score = 0;
+      if (query) {
+        if (titleLower.includes(query)) score += 1000;
+        if (tagsLower.includes(query)) score += 600;
+        if (matchedFull) score += 300;
+        for (const token of matchedTokens) {
+          if (titleLower.includes(token)) score += 120;
+          if (tagsLower.includes(token)) score += 80;
+          score += 30;
+        }
+        if (tokens.length > 1 && matchedTokens.length === tokens.length) score += 200;
+      }
+      let at = query && matchedFull ? lower.indexOf(query) : -1;
+      let matchLen = query.length;
+      if (at < 0 && matchedTokens.length > 0) {
+        const hitToken = [...matchedTokens].sort((a, b) => b.length - a.length)[0];
+        at = lower.indexOf(hitToken);
+        matchLen = hitToken.length;
+      }
+      const snippet = at < 0 ? text.slice(0, 180) : text.slice(Math.max(0, at - 60), at + matchLen + 100);
+      scored.push({
+        score,
+        order,
+        item: { id, kind, title, fields: entry.fields, policy, snippet, ...(validity ? { validity } : {}) },
+      });
+      if (!query && scored.length >= limit) break;
     }
-    return results;
+    if (query) {
+      scored.sort((a, b) => b.score - a.score || a.order - b.order);
+    }
+    return scored.slice(0, limit).map(entry => entry.item);
   }
 }

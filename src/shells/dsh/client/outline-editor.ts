@@ -130,6 +130,9 @@ export function createOutlineEditor(rt: ClientRuntime) {
       rawHref?: string;
     } | null>(null);
     const [aiInstruction, setAiInstruction] = React.useState("");
+    const [mountingKbIds, setMountingKbIds] = React.useState<
+      Record<string, number>
+    >({});
     const [titleDraft, setTitleDraft] = React.useState<{
       id: string;
       value: string;
@@ -316,6 +319,80 @@ export function createOutlineEditor(rt: ClientRuntime) {
         }
       };
     }, [isDirty]);
+
+    React.useEffect(() => {
+      setMountingKbIds({});
+    }, [props.projectId]);
+
+    React.useEffect(() => {
+      const entries =
+        mandatoryOverride?.mandatoryKbEntries ?? payload?.mandatoryKbEntries;
+      if (!entries) return;
+      const activeKeys = Object.keys(mountingKbIds);
+      if (activeKeys.length === 0) return;
+      const boundKbIds = new Set<string>();
+      if (payload?.outline.kind === "value") {
+        for (const node of payload.outline.outline.nodes) {
+          if (!node.included) continue;
+          for (const ev of node.evidence ?? []) {
+            if (ev.source === "kb") boundKbIds.add(ev.ref);
+          }
+        }
+      }
+      const excludedIds = new Set(
+        mandatoryOverride?.validExcludedKbIds ??
+          payload?.validExcludedKbIds ??
+          [],
+      );
+      const entryById = new Map(entries.map((entry) => [entry.id, entry]));
+      const completed = activeKeys.filter((id) => {
+        const entry = entryById.get(id);
+        return (
+          !entry ||
+          !entry.eligible ||
+          excludedIds.has(id) ||
+          boundKbIds.has(id)
+        );
+      });
+      if (completed.length === 0) return;
+      setMountingKbIds((prev) => {
+        const next = { ...prev };
+        for (const id of completed) delete next[id];
+        return next;
+      });
+      props.onReloadOverview();
+    }, [
+      mandatoryOverride,
+      payload?.mandatoryKbEntries,
+      payload?.validExcludedKbIds,
+      payload?.outline,
+      mountingKbIds,
+    ]);
+
+    React.useEffect(() => {
+      const now = Date.now();
+      const activeIds = Object.entries(mountingKbIds).filter(
+        ([, startedAt]) => now - startedAt < 180_000,
+      );
+      if (activeIds.length === 0) {
+        if (Object.keys(mountingKbIds).length > 0) setMountingKbIds({});
+        return;
+      }
+      const timer = window.setInterval(() => {
+        const tNow = Date.now();
+        setMountingKbIds((prev) => {
+          const next: Record<string, number> = {};
+          for (const [id, startedAt] of Object.entries(prev)) {
+            if (tNow - startedAt < 180_000) next[id] = startedAt;
+          }
+          return Object.keys(next).length === Object.keys(prev).length
+            ? prev
+            : next;
+        });
+        resource.reload();
+      }, 3000);
+      return () => window.clearInterval(timer);
+    }, [mountingKbIds, resource.reload]);
 
     const commitEdit = (
       nextOrUpdater:
@@ -832,6 +909,7 @@ export function createOutlineEditor(rt: ClientRuntime) {
           projectName: payload.project.name,
         });
         await send(targetSessionId, prompt);
+        setMountingKbIds((prev) => ({ ...prev, [item.id]: Date.now() }));
       }, t("mandatoryKbAiMountSent"));
 
     const handleUploadMaterial = (nodeId: string, defaultTitle?: string) =>
@@ -1338,31 +1416,38 @@ export function createOutlineEditor(rt: ClientRuntime) {
                             t("mandatoryKbRestore"),
                           )
                         : item.status === "missing"
-                          ? h(
-                              React.Fragment,
-                              null,
-                              h(
-                                "button",
-                                {
-                                  type: "button",
-                                  className: "seal-btn-primary seal-btn-sm",
-                                  disabled:
-                                    action.busy ||
-                                    !payload.binding?.sessionId,
-                                  title: !payload.binding?.sessionId
-                                    ? t("mandatoryKbNoSession")
-                                    : undefined,
-                                  onClick: () =>
-                                    void handleAiMountMandatoryKb(item),
-                                },
-                                t("mandatoryKbAiMount"),
-                              ),
-                              renderMandatoryExcludeButton(
-                                item.id,
-                                isExcludingThis,
-                                t("mandatoryKbExclude"),
-                              ),
-                            )
+                          ? (() => {
+                              const isMountingThis =
+                                mountingKbIds[item.id] !== undefined;
+                              return h(
+                                React.Fragment,
+                                null,
+                                h(
+                                  "button",
+                                  {
+                                    type: "button",
+                                    className: "seal-btn-primary seal-btn-sm",
+                                    disabled:
+                                      action.busy ||
+                                      !payload.binding?.sessionId ||
+                                      isMountingThis,
+                                    title: !payload.binding?.sessionId
+                                      ? t("mandatoryKbNoSession")
+                                      : undefined,
+                                    onClick: () =>
+                                      void handleAiMountMandatoryKb(item),
+                                  },
+                                  isMountingThis
+                                    ? t("mandatoryKbAiMounting")
+                                    : t("mandatoryKbAiMount"),
+                                ),
+                                renderMandatoryExcludeButton(
+                                  item.id,
+                                  isExcludingThis,
+                                  t("mandatoryKbExclude"),
+                                ),
+                              );
+                            })()
                           : item.status === "bound"
                             ? renderMandatoryExcludeButton(
                                 item.id,
@@ -1376,6 +1461,13 @@ export function createOutlineEditor(rt: ClientRuntime) {
                               ),
                     ),
                   ),
+                  mountingKbIds[item.id] !== undefined &&
+                    item.status === "missing" &&
+                    h(
+                      "span",
+                      { className: "seal-small seal-muted" },
+                      t("mandatoryKbAiMountingHint"),
+                    ),
                   (item.policy.applyWhen ||
                     item.exclusionReason ||
                     item.ineligibleReason) &&

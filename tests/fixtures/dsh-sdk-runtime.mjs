@@ -995,20 +995,23 @@ try {
     assert.ok(!fullRead.text.includes('[t:0/r:0/c:0]'), 'Compact render folds empty cell shell');
     assert.match(fullRead.text, /\[t:0\/r:0\/c:0\/p:0\] 报价/);
     assert.match(fullRead.text, /\[t:0\/r:0\/c:1\] ⟦0:⟧/);
+    assert.ok(!fullRead.text.includes('[t:0/r:0/c:1/p:0]'), 'Compact render omits redundant empty /p:0 line after empty cell ⟦0:⟧');
     assert.ok(fullRead.text.length < fullRead.jsonLength * 0.55, `Compact render (${fullRead.text.length}) must substantially compress JSON (${fullRead.jsonLength})`);
 
-    // 2. cursor accepts both object and JSON string, and invalid cursor produces actionable Chinese error
+    // 2. cursor accepts both object and JSON string (including passing next whole object directly without mode), and invalid cursor produces actionable Chinese error
     const page1 = await invokeSuccessRaw('seal_doc_read', { project: m37Project, file: 'tender/1.docx', mode: 'blocks', limit: 2 });
     assert.ok(page1.data.next?.cursor);
     assert.match(page1.text, /truncated=true/);
     assert.match(page1.text, /next=/);
     const page2Obj = await success('seal_doc_read', { project: m37Project, file: 'tender/1.docx', ...page1.data.next });
+    const page2NextAsCursor = await success('seal_doc_read', { project: m37Project, file: 'tender/1.docx', cursor: page1.data.next });
     const page2Str = await success('seal_doc_read', {
       project: m37Project, file: 'tender/1.docx', mode: page1.data.next.mode, limit: page1.data.next.limit,
       maxChars: page1.data.next.maxChars, context: page1.data.next.context,
       cursor: JSON.stringify(page1.data.next.cursor),
     });
     assert.deepEqual(page2Obj.items, page2Str.items);
+    assert.deepEqual(page2NextAsCursor.items, page2Obj.items);
     const partialRead = await invokeSuccessRaw('seal_doc_read', { project: m37Project, file: 'tender/1.docx', mode: 'blocks', limit: 1, maxChars: 4 });
     assert.match(partialRead.text, /frag:0\.\.4\//);
     await failure('seal_doc_read', { project: m37Project, file: 'tender/1.docx', mode: 'blocks', cursor: '{bad-json' }, /cursor/);

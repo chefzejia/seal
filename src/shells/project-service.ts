@@ -898,15 +898,25 @@ async function loadFactContext(
   };
 }
 
-function factValues(operations: readonly AgentEdit[]): string[] {
+type InputAgentEdit =
+  | Exclude<AgentEdit, { op: "insert_image" }>
+  | (Omit<Extract<AgentEdit, { op: "insert_image" }>, "image"> & {
+      image?: string;
+      images?: string[];
+      kbId?: string;
+    });
+
+function factValues(operations: readonly InputAgentEdit[]): string[] {
   const values: string[] = [];
   for (const operation of operations) {
     if (!operation || typeof operation !== "object") continue;
     if (
-      (operation.op === "replace" || operation.op === "set_cell") &&
-      typeof operation.value === "string"
+      (operation.op === "replace" ||
+        operation.op === "set_cell" ||
+        operation.op === "mark_pending") &&
+      typeof (operation as { value?: unknown }).value === "string"
     )
-      values.push(operation.value);
+      values.push((operation as { value: string }).value);
     else if (
       operation.op === "insert" &&
       typeof operation.markdown === "string"
@@ -1017,10 +1027,11 @@ async function resolveOperations(
   host: HostPort,
   root: string,
   project: Awaited<ReturnType<typeof readProject>>,
-  operations: readonly AgentEdit[],
+  operations: readonly InputAgentEdit[],
   loadedFacts: Awaited<ReturnType<typeof loadFactContext>>,
 ): Promise<{
   resolvedOperations: AgentEdit[];
+  originIndexByResolved: number[];
   facts: Map<AgentEdit, FactResolution>;
   images: Map<AgentEdit, Uint8Array>;
   markdownImages: Map<AgentEdit, Uint8Array[]>;
@@ -1029,6 +1040,7 @@ async function resolveOperations(
 }> {
   const { context, knowledgeError, quoteErrors } = loadedFacts;
   const resolvedOperations: AgentEdit[] = [];
+  const originIndexByResolved: number[] = [];
   const facts = new Map<AgentEdit, FactResolution>(),
     images = new Map<AgentEdit, Uint8Array>(),
     markdownImages = new Map<AgentEdit, Uint8Array[]>(),
@@ -1114,7 +1126,8 @@ async function resolveOperations(
         throw new Error("编辑操作必须是对象");
       }
       if (operation.op === "dismiss_hint" || operation.op === "dismiss_hints") {
-        resolvedOperations.push(operation);
+        resolvedOperations.push(operation as AgentEdit);
+        originIndexByResolved.push(index);
         continue;
       }
       if (operation.op === "insert_toc") {
@@ -1135,7 +1148,8 @@ async function resolveOperations(
         if (typeof operation.at !== "string" || !/^(?:p|t):(?:0|[1-9]\d*)$/.test(operation.at)) {
           throw new Error("insert_toc 仅支持正文顶层段落或表格地址（p:N 或 t:N）");
         }
-        resolvedOperations.push(operation);
+        resolvedOperations.push(operation as AgentEdit);
+        originIndexByResolved.push(index);
         continue;
       }
       if (operation.op === "copy_from_kb") {
@@ -1198,7 +1212,7 @@ async function resolveOperations(
             operation.kbId,
           );
           const sourceRange = parseSourceRange(rawSourceRange);
-          kbCopies.set(operation, {
+          kbCopies.set(operation as AgentEdit, {
             kbId: material.id,
             kbKind: "material",
             sourceDigest: kbEntryContentDigest(material, {
@@ -1209,7 +1223,8 @@ async function resolveOperations(
             sourceRange,
             sourceDocxRel: rawSourceDocx,
           });
-          resolvedOperations.push(operation);
+          resolvedOperations.push(operation as AgentEdit);
+          originIndexByResolved.push(index);
           continue;
         }
         let markdown = material.body;
@@ -1262,7 +1277,7 @@ async function resolveOperations(
           copyImages.push(resolvedImg.bytes);
           mediaSources.push(resolvedImg.source);
           mediaHashes.push(sha256Hex(resolvedImg.bytes));
-          add(operation, {
+          add(operation as AgentEdit, {
             value: "",
             sources: [resolvedImg.source],
             spans: [],
@@ -1279,7 +1294,7 @@ async function resolveOperations(
             mdPhysicalVaultRoot = null;
           }
         }
-        kbCopies.set(operation, {
+        kbCopies.set(operation as AgentEdit, {
           kbId: material.id,
           kbKind: "material",
           sourceDigest: await computeMaterialContentDigest(host, mdPhysicalVaultRoot, material),
@@ -1289,16 +1304,21 @@ async function resolveOperations(
           mediaSources,
           mediaHashes,
         });
-        resolvedOperations.push(operation);
+        resolvedOperations.push(operation as AgentEdit);
+        originIndexByResolved.push(index);
         continue;
       }
       if (operation.op === "replace" || operation.op === "set_cell") {
         if (typeof operation.value === "string") {
-          operation.value = resolveText(operation, operation.value);
+          operation.value = resolveText(operation as AgentEdit, operation.value);
+        }
+      } else if (operation.op === "mark_pending") {
+        if (typeof operation.value === "string") {
+          operation.value = resolveText(operation as AgentEdit, operation.value);
         }
       } else if (operation.op === "insert") {
         if (typeof operation.markdown === "string") {
-          operation.markdown = resolveText(operation, operation.markdown, true);
+          operation.markdown = resolveText(operation as AgentEdit, operation.markdown, true);
         }
       } else if (operation.op === "insert_rows") {
         if (Array.isArray(operation.rows)) {
@@ -1307,7 +1327,7 @@ async function resolveOperations(
             if (!Array.isArray(row)) continue;
             for (let col = 0; col < row.length; col++) {
               if (typeof row[col] === "string") {
-                row[col] = resolveText(operation, row[col], false, {
+                row[col] = resolveText(operation as AgentEdit, row[col], false, {
                   row: rowIdx,
                   col,
                 });
@@ -1317,9 +1337,79 @@ async function resolveOperations(
         }
       }
       if (operation.op === "insert_image") {
-        if (typeof operation.image === "string") {
-          images.set(operation, await readImage(operation, operation.image));
+        const hasImage = operation.image !== undefined;
+        const hasImages = operation.images !== undefined;
+        const hasKbId = operation.kbId !== undefined;
+        const sourceCount = Number(hasImage) + Number(hasImages) + Number(hasKbId);
+        if (sourceCount !== 1) {
+          throw new Error(
+            sourceCount === 0
+              ? "insert_image 必须提供 image、images 或 kbId 之一"
+              : "insert_image 的 image、images 与 kbId 不能同时指定",
+          );
         }
+        if (hasImage) {
+          if (typeof operation.image !== "string") {
+            throw new Error("insert_image 的 image 必须为字符串路径");
+          }
+          const resolvedOp = operation as AgentEdit;
+          images.set(resolvedOp, await readImage(resolvedOp, operation.image));
+          resolvedOperations.push(resolvedOp);
+          originIndexByResolved.push(index);
+          continue;
+        }
+        if (operation.replaceText !== undefined) {
+          throw new Error("使用 images 或 kbId 批量插图时不支持 replaceText");
+        }
+        let refs: string[];
+        if (hasImages) {
+          if (
+            !Array.isArray(operation.images) ||
+            operation.images.length === 0 ||
+            operation.images.some((item) => typeof item !== "string" || !item.trim())
+          ) {
+            throw new Error("insert_image 的 images 必须是非空图片路径数组");
+          }
+          refs = operation.images;
+        } else {
+          if (typeof operation.kbId !== "string" || !/^[\p{L}\p{N}-]+$/u.test(operation.kbId)) {
+            throw new Error("insert_image 的 kbId 无效");
+          }
+          if (!project.vaultId) {
+            throw new Error("insert_image 使用 kbId 需要项目关联企业知识库");
+          }
+          if (knowledgeError) {
+            throw new Error(`无法读取投标关联的知识库：${knowledgeError}`);
+          }
+          const entry = context.records.get(operation.kbId) ?? context.materials?.get(operation.kbId);
+          if (!entry) {
+            throw new Error(`知识库证据记录或素材不存在：${operation.kbId}`);
+          }
+          const imageFiles = asStringList(entry.fields.files).filter((rel) =>
+            BASIC_IMAGE_EXTS.has(path.extname(rel).toLocaleLowerCase("en-US")),
+          );
+          if (imageFiles.length === 0) {
+            throw new Error(`知识库记录不包含可挂载的图片文件：${operation.kbId}`);
+          }
+          refs = imageFiles.map((rel) => `kb:${entry.id}/${rel}`);
+        }
+        const batchExpanded: Array<{ op: AgentEdit; bytes: Uint8Array }> = [];
+        for (const [imgIdx, ref] of refs.entries()) {
+          const { images: _imgs, kbId: _kb, ...rest } = operation;
+          const expanded: AgentEdit = {
+            ...rest,
+            op: "insert_image",
+            image: ref,
+          } as AgentEdit;
+          if (imgIdx > 0) delete (expanded as { pageBreakBefore?: boolean }).pageBreakBefore;
+          batchExpanded.push({ op: expanded, bytes: await readImage(expanded, ref) });
+        }
+        for (const item of batchExpanded) {
+          images.set(item.op, item.bytes);
+          resolvedOperations.push(item.op);
+          originIndexByResolved.push(index);
+        }
+        continue;
       } else if (
         operation.op === "insert" &&
         typeof operation.markdown === "string"
@@ -1327,20 +1417,24 @@ async function resolveOperations(
         const refs = markdownImageTokens(operation.markdown).images,
           contents: Uint8Array[] = [];
         for (const [imageIndex, image] of refs.entries())
-          contents.push(await readImage(operation, image.href, imageIndex));
-        markdownImages.set(operation, contents);
+          contents.push(await readImage(operation as AgentEdit, image.href, imageIndex));
+        markdownImages.set(operation as AgentEdit, contents);
       }
-      resolvedOperations.push(operation);
+      resolvedOperations.push(operation as AgentEdit);
+      originIndexByResolved.push(index);
     } catch (error) {
+      const resolvedIndex = resolvedOperations.length;
       resolutionErrors.set(
-        index,
+        resolvedIndex,
         error instanceof Error ? error.message : String(error),
       );
-      resolvedOperations.push(operation);
+      resolvedOperations.push(operation as AgentEdit);
+      originIndexByResolved.push(index);
     }
   }
   return {
     resolvedOperations,
+    originIndexByResolved,
     facts,
     images,
     markdownImages,
@@ -3150,7 +3244,7 @@ export async function executeProjectCommandUnlocked(
     if (actualDraft !== draft || (await lstat(draft)).isSymbolicLink()) {
       throw new Error("分册路径不是项目内的普通文件");
     }
-    const operations = command.ops as AgentEdit[];
+    const operations = command.ops as InputAgentEdit[];
     if (!Array.isArray(operations)) throw new Error("ops 必须是列表");
     const old = await readFile(actualDraft),
       key = await ledgerKey(host),
@@ -3183,6 +3277,7 @@ export async function executeProjectCommandUnlocked(
     );
     const {
       resolvedOperations,
+      originIndexByResolved,
       facts,
       images,
       markdownImages,
@@ -3219,8 +3314,12 @@ export async function executeProjectCommandUnlocked(
         ...(typography ? { typography } : {}),
       });
     } catch (error) {
-      const reason = error instanceof Error ? error.message : String(error);
-      const diagnostic = await diagnoseEditFailure({
+      const rawReason = error instanceof Error ? error.message : String(error);
+      const reason = rawReason.replace(/^操作 (\d+)：/, (_m, num) => {
+        const callerIdx = originIndexByResolved[Number(num) - 1];
+        return callerIdx === undefined ? _m : `操作 ${callerIdx + 1}：`;
+      });
+      const rawDiagnostic = await diagnoseEditFailure({
         name,
         old,
         base: baseBytes,
@@ -3235,7 +3334,34 @@ export async function executeProjectCommandUnlocked(
         reason,
         ...(typography ? { typography } : {}),
       });
-      throw new Error(JSON.stringify(diagnostic));
+      const diagnosticByCaller = new Map<number, (typeof rawDiagnostic.results)[number]>();
+      for (const item of rawDiagnostic.results) {
+        const callerIdx = originIndexByResolved[item.index] ?? item.index;
+        const prev = diagnosticByCaller.get(callerIdx);
+        if (!prev || (prev.status !== "rejected" && item.status === "rejected")) {
+          diagnosticByCaller.set(callerIdx, {
+            ...item,
+            index: callerIdx,
+            op: operations[callerIdx]?.op ?? item.op,
+          });
+        }
+      }
+      const collapsedDiagResults = operations.map((op, callerIdx) => {
+        const item = diagnosticByCaller.get(callerIdx);
+        if (item) return item;
+        return {
+          index: callerIdx,
+          op: op?.op,
+          status: "rolled_back" as const,
+          suggestion: "整批未写入；请修正被拒绝的操作后重新提交。",
+        };
+      });
+      throw new Error(
+        JSON.stringify({
+          ...rawDiagnostic,
+          results: collapsedDiagResults,
+        }),
+      );
     }
     await sealLedger(result.ledger, root, key);
     await persistEditedDraft(
@@ -3246,10 +3372,22 @@ export async function executeProjectCommandUnlocked(
       result.output,
       result.ledger,
     );
+    const groupedViews = operations.map(
+      () => [] as Array<{ address: string; kind: string; text: string }>,
+    );
+    for (const [resolvedIdx, item] of result.results.entries()) {
+      const callerIdx = originIndexByResolved[resolvedIdx] ?? resolvedIdx;
+      groupedViews[callerIdx].push(...item.views);
+    }
+    const collapsedResults = operations.map((op, callerIdx) => ({
+      op: op.op,
+      status: "applied" as const,
+      views: groupedViews[callerIdx],
+    }));
     return {
       draft: name,
-      operations: result.operations,
-      results: result.results,
+      operations: collapsedResults.length,
+      results: collapsedResults,
       pending: result.pending.map(
         ({ originalHighlights: _originalHighlights, ...item }) => item,
       ),

@@ -1061,21 +1061,15 @@ export function createReviewViews(rt: ClientRuntime) {
                 ),
               ),
               review.outlineSummary?.kind === "value" &&
+                tab !== "outline" &&
                 h(
                   "button",
                   {
                     type: "button",
                     className: "seal-btn-sm",
-                    onClick: () => {
-                      if (tab !== "outline") setTab("outline");
-                      else if (!dirty || window.confirm(t("leave"))) {
-                        openGlobalOutlineEditor(review.projectId);
-                      }
-                    },
+                    onClick: () => setTab("outline"),
                   },
-                  tab === "outline"
-                    ? t("outlineOpenFull")
-                    : t("outlineTab"),
+                  t("outlineTab"),
                 ),
             ),
           !(
