@@ -30,6 +30,12 @@ interface RawVaultMeta {
   name?: string;
 }
 
+function sanitizeContextField(value: unknown, fallback = ""): string {
+  if (typeof value !== "string") return fallback;
+  const cleaned = value.replace(/[\r\n\u2028\u2029\u0000-\u001f\u007f]+/g, " ").trim();
+  return cleaned || fallback;
+}
+
 function readJsonSync<T>(filePath: string): T | null {
   try {
     if (!fs.existsSync(filePath)) return null;
@@ -52,7 +58,8 @@ function readVaultNameSync(vaultId: string | null | undefined): string | null {
     const meta = readJsonSync<RawVaultMeta>(
       path.join(knowledgeBasesRoot(), vaultId.trim(), "vault.json"),
     );
-    return typeof meta?.name === "string" && meta.name.trim() ? meta.name.trim() : null;
+    const cleaned = sanitizeContextField(meta?.name);
+    return cleaned || null;
   } catch {
     return null;
   }
@@ -131,6 +138,7 @@ export function buildSealRuntimeContext(cwd: string | undefined): string {
   const kind = detectWorkspaceKind(cwd);
   if (!cwd || !kind) return "";
 
+  const safeCwd = sanitizeContextField(cwd);
   if (kind === "bid") {
     const project = readJsonSync<RawProjectMeta>(path.join(cwd, "seal-project.json"));
     if (!project) return "";
@@ -138,33 +146,36 @@ export function buildSealRuntimeContext(cwd: string | undefined): string {
     const ledger = readJsonSync<RawLedgerMeta>(path.join(cwd, "ledger.json"));
     const mode = project.workflowMode ?? "outline_first";
     const tenders = (project.tenders ?? [])
-      .map((item) => item?.copy)
-      .filter((item): item is string => typeof item === "string" && item.trim().length > 0)
+      .map((item) => sanitizeContextField(item?.copy))
+      .filter((item) => item.length > 0)
       .join("、") || "见项目 tender/ 目录";
     const vaultId = typeof project.vaultId === "string" && project.vaultId.trim() ? project.vaultId.trim() : null;
+    const safeVaultId = vaultId ? sanitizeContextField(vaultId) : null;
     const vaultName = readVaultNameSync(vaultId);
-    const vaultLine = vaultId
+    const vaultLine = safeVaultId
       ? vaultName
-        ? `${vaultName}（vaultId: ${vaultId}；用 \`seal_kb_search\` / \`seal_kb_get\` 检索主体与证据）`
-        : `${vaultId}（用 \`seal_kb_search\` / \`seal_kb_get\` 检索主体与证据）`
+        ? `${vaultName}（vaultId: ${safeVaultId}；用 \`seal_kb_search\` / \`seal_kb_get\` 检索主体与证据）`
+        : `${safeVaultId}（用 \`seal_kb_search\` / \`seal_kb_get\` 检索主体与证据）`
       : "未关联企业知识库（无库模式：事实性内容允许填写但保持待定交人核对，不得编造主体资质、业绩或数据）";
+    const confirmationDigest = sanitizeContextField(ledger?.outlineConfirmation?.digest);
     const isConfirmed =
       mode === "outline_first" &&
-      typeof ledger?.outlineConfirmation?.digest === "string" &&
-      ledger.outlineConfirmation.digest.trim().length > 0;
-    const drafts = Array.isArray(project.drafts) ? project.drafts : [];
+      confirmationDigest.length > 0;
+    const drafts = Array.isArray(project.drafts)
+      ? project.drafts.map((d) => sanitizeContextField(d)).filter((d) => d.length > 0)
+      : [];
     const volumeNames = (outline?.volumes ?? [])
-      .map((v) => v?.name)
-      .filter((n): n is string => typeof n === "string" && n.trim().length > 0);
+      .map((v) => sanitizeContextField(v?.name))
+      .filter((n) => n.length > 0);
     const includedCount = Array.isArray(outline?.nodes)
       ? outline.nodes.filter((n) => n?.included !== false).length
       : 0;
 
     const lines = [
-      `项目目录：${cwd}`,
-      `项目名称：${project.name ?? path.basename(cwd)}`,
+      `项目目录：${safeCwd}`,
+      `项目名称：${sanitizeContextField(project.name, sanitizeContextField(path.basename(cwd), "未命名项目"))}`,
       `项目登记招标副本：${tenders}`,
-      `截标日：${project.deadline ?? "未设定"}`,
+      `截标日：${sanitizeContextField(project.deadline, "未设定")}`,
       `关联企业知识库：${vaultLine}`,
       `当前编制模式：${mode === "outline_first" ? "先确认大纲再生成标书（outline_first）" : "直接生成（direct）"}`,
     ];
@@ -181,8 +192,9 @@ export function buildSealRuntimeContext(cwd: string | undefined): string {
         "- 提交或更新大纲后立即向人汇报大纲结构、评分项覆盖与待补材料清单，提示在右侧栏或全宽大纲编辑器修改、补传材料并点击「确认大纲并开始生成标书」，随后暂停等待；在人确认大纲前严禁调用 `seal_doc_extract` 或 `seal_doc_edit` 编辑草稿。",
       );
     } else if (mode === "outline_first" && isConfirmed) {
+      const confirmedAt = sanitizeContextField(ledger?.outlineConfirmation?.confirmedAt, "已确认");
       lines.push(
-        `当前阶段：【阶段二（大纲已人工确认：摘要 ${ledger!.outlineConfirmation!.digest!.slice(0, 16)}…，确认于 ${ledger!.outlineConfirmation!.confirmedAt ?? "已确认"}）】`,
+        `当前阶段：【阶段二（大纲已人工确认：摘要 ${confirmationDigest.slice(0, 16)}…，确认于 ${confirmedAt}）】`,
         `已规划分册：${volumeNames.join("、") || "默认分册"}；启用章节：${includedCount} 节；当前已提取草稿分册：${drafts.join("、") || "尚未提取"}`,
         "阶段二执行协议：",
         "1. 先调用 `seal_outline(action=\"get\")` 读入最新人工确认版大纲（含增删改后的章节、单节 `note` 写作批注、绑定 KB 记录及人上传至 `materials/` 的文件与 `renderedPages`）。",
@@ -204,17 +216,17 @@ export function buildSealRuntimeContext(cwd: string | undefined): string {
   // Knowledge base workspace
   const vault = readJsonSync<RawVaultMeta>(path.join(cwd, "vault.json"));
   if (!vault) return "";
-  const vaultId = vault.vaultId ?? path.basename(cwd);
+  const vaultId = sanitizeContextField(vault.vaultId, sanitizeContextField(path.basename(cwd), "unknown-vault"));
   const batches = listPendingKbBatchesSync(cwd);
   const batchSummary =
     batches.length > 0
       ? batches
-          .map((b) => `${b.batchId}（待处理 ${b.pendingCount}/${b.totalCount}）`)
+          .map((b) => `${sanitizeContextField(b.batchId)}（待处理 ${b.pendingCount}/${b.totalCount}）`)
           .join("、")
       : "暂无待处理批次";
   return [
-    `知识库根目录（vaultRoot）：${cwd}`,
-    `知识库名称：${vault.name ?? vaultId}（vaultId: ${vaultId}）`,
+    `知识库根目录（vaultRoot）：${safeCwd}`,
+    `知识库名称：${sanitizeContextField(vault.name, vaultId)}（vaultId: ${vaultId}）`,
     `入库待分类批次：${batchSummary}`,
     "执行协议：先用 `seal_kb_search(vaultId, batchId)` 与 `seal_kb_get(vaultId, id, offset)` 逐页读取待分类候选；按 `seal-kb` 规范归纳主体档案、证据记录（含合理 `validUntil`、`inclusion`、`reuseMode`、`applyWhen`）与写作素材并调用 `seal_kb_save` 写入，处理完毕用 `dismissCandidateIds` / `dismiss_candidates` 标记已处理，最后向人汇报需要核实的主体与条目清单。",
   ].join("\n");
