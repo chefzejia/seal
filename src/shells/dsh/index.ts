@@ -1,4 +1,9 @@
 import { NodeHostPort } from "../node-host.js";
+import {
+  buildSealRuntimeContext,
+  buildSealWorkspaceSection,
+  resolveSealSessionCwd,
+} from "./context-provider.js";
 import { registerProjectTools, type ToolContext } from "./project-tools.js";
 import { SEAL_BID_SKILL } from "./seal-bid-skill.js";
 import { SEAL_KB_SKILL } from "./seal-kb-skill.js";
@@ -15,6 +20,23 @@ interface SkillsRegistry {
   register(skill: typeof SEAL_BID_SKILL): () => void;
 }
 
+interface SystemPromptRegistry {
+  section(definition: {
+    name: string;
+    order: number;
+    text: string | ((context: unknown) => string);
+    interpolate?: boolean;
+    retirement?: string;
+  }): () => void;
+  context(definition: {
+    name: string;
+    order: number;
+    text: string | ((context: unknown) => string);
+    interpolate?: boolean;
+    required?: boolean;
+  }): () => void;
+}
+
 export function apply(
   ctx: ToolContext & {
     inject(
@@ -28,6 +50,13 @@ export function apply(
       dependencies: ["skills"],
       operation: (context: {
         skills: SkillsRegistry;
+        effect(operation: () => () => void): unknown;
+      }) => void,
+    ): unknown;
+    inject(
+      dependencies: ["systemPrompt"],
+      operation: (context: {
+        systemPrompt: SystemPromptRegistry;
         effect(operation: () => () => void): unknown;
       }) => void,
     ): unknown;
@@ -48,6 +77,28 @@ export function apply(
     context.effect(() => () => {
       disposeBid();
       disposeKb();
+    });
+  });
+  ctx.inject(["systemPrompt"], (context) => {
+    const disposeSection = context.systemPrompt.section({
+      name: "seal:workspace",
+      order: 650,
+      interpolate: false,
+      text: (assembleContext) =>
+        buildSealWorkspaceSection(resolveSealSessionCwd(assembleContext)),
+      retirement: "当前会话已离开 Seal 工作区，不再适用 Seal 编制规范。",
+    });
+    const disposeContext = context.systemPrompt.context({
+      name: "seal:project-state",
+      order: 250,
+      interpolate: false,
+      required: true,
+      text: (assembleContext) =>
+        buildSealRuntimeContext(resolveSealSessionCwd(assembleContext)),
+    });
+    context.effect(() => () => {
+      disposeSection();
+      disposeContext();
     });
   });
 }

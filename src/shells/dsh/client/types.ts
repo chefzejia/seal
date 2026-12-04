@@ -185,6 +185,7 @@ export interface ClientRuntime {
     cwd?: string;
     initialStamp?: string;
     sessionSignal?: string;
+    sessionBusy?: boolean;
     onChange(): void;
   }) => void;
   useAction: () => ActionController;

@@ -152,10 +152,10 @@ test('M39 toc: multi-level headings, relative indent, right dot tab, _TocSeal_ b
   }
   assert.ok(!xml.includes('_Seal_'));
 
-  // Relative indentation: minLevel=1 -> 0, 420, 840, 0 dxa.
-  assert.ok(xml.includes('<w:ind w:left="0"/>'));
-  assert.ok(xml.includes('<w:ind w:left="420"/>'));
-  assert.ok(xml.includes('<w:ind w:left="840"/>'));
+  // Relative indentation: minLevel=1 -> 0, 420, 840, 0 dxa, with right margin reserving dot-leader space.
+  assert.ok(xml.includes('<w:ind w:left="0" w:right="480"/>'));
+  assert.ok(xml.includes('<w:ind w:left="420" w:right="480"/>'));
+  assert.ok(xml.includes('<w:ind w:left="840" w:right="480"/>'));
 
   // Right-aligned dot leader tab stop matching content width (11906 - 1800 - 1800 = 8306).
   assert.ok(xml.includes('<w:tabs><w:tab w:val="right" w:leader="dot" w:pos="8306"/></w:tabs>'));
@@ -199,7 +199,7 @@ test('M39 toc: maxLevel filters headings and relative minLevel shifts indentatio
   assert.ok(xml.includes('TOC \\o "1-2" \\h \\z \\u'));
   assert.ok(xml.includes('Section A'));
   assert.ok(!xml.includes('w:anchor="_TocSeal_2"'));
-  assert.ok(xml.includes('<w:ind w:left="0"/>'));
+  assert.ok(xml.includes('<w:ind w:left="0" w:right="480"/>'));
 });
 
 test('M39 toc: ensureUpdateFieldsSetting handles existing, self-closing, false value, and missing settings.xml', async () => {

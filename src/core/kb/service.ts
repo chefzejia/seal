@@ -129,13 +129,56 @@ export function assertHealthReferenceDate(value: string): void {
   if (!validDate(value)) throw new Error('体检参考日必须为合法 YYYY-MM-DD');
 }
 
+const NON_EXPIRING_RECORD_TYPES = new Set([
+  '业绩合同',
+  '验收证明',
+  '财务审计',
+  '财务报告',
+  '审计报告',
+]);
+
 function recordValidity(entry: KbEntry, referenceDate: string): HealthReport['records'][number]['validity'] {
   const expiry = entry.fields.validUntil;
   if (expiry === '不适用') return 'not_applicable';
   if (expiry === '长期') return 'valid';
+  if (
+    (expiry === undefined || expiry === null || (typeof expiry === 'string' && !expiry.trim())) &&
+    typeof entry.fields.type === 'string' &&
+    NON_EXPIRING_RECORD_TYPES.has(entry.fields.type)
+  ) {
+    return 'not_applicable';
+  }
   if (typeof expiry !== 'string' || !validDate(expiry)) return 'unknown';
   const days = (Date.parse(`${expiry}T00:00:00Z`) - Date.parse(`${referenceDate}T00:00:00Z`)) / 86400000;
   return days < 0 ? 'expired' : days <= 60 ? 'expiring_soon' : 'valid';
+}
+
+function resolveHolderAttribution(
+  holder: unknown,
+  legalName: unknown,
+  forbidden: readonly string[],
+  thirdParty: readonly string[],
+): HealthReport['records'][number]['subject'] {
+  if (typeof holder !== 'string' || !holder.trim()) return 'unknown';
+  const normalized = holder.trim();
+  const parts = normalized
+    .split(/[；;、,，\/]+/u)
+    .map((part) => part.trim())
+    .filter(Boolean);
+  if (forbidden.includes(normalized) || parts.some((part) => forbidden.includes(part))) {
+    return 'forbidden';
+  }
+  const ownName = typeof legalName === 'string' ? legalName.trim() : '';
+  if (ownName && (normalized === ownName || parts.includes(ownName))) {
+    return 'self';
+  }
+  if (
+    thirdParty.includes(normalized) ||
+    (parts.length > 0 && parts.every((part) => thirdParty.includes(part)))
+  ) {
+    return 'third_party';
+  }
+  return 'mismatch';
 }
 
 function stringList(value: KbValue | undefined): string[] {
@@ -1441,7 +1484,12 @@ export class KnowledgeBase {
     const holder = entry.fields[holderField];
     const forbidden = stringList(subject.fields.forbiddenAffiliates);
     const thirdParty = stringList(subject.fields.thirdPartyHolders);
-    const attribution: HealthReport['records'][number]['subject'] = typeof holder !== 'string' || !holder ? 'unknown' : holder === subject.fields.legalName ? 'self' : forbidden.includes(holder) ? 'forbidden' : thirdParty.includes(holder) ? 'third_party' : 'mismatch';
+    const attribution = resolveHolderAttribution(
+      holder,
+      subject.fields.legalName,
+      forbidden,
+      thirdParty,
+    );
     if (!nonempty(entry.fields.type)) add('record_type_missing', '资料类型缺失', 'type');
     const type = entry.fields.type;
     const required = typeof type === 'string' && certificateTypes.has(type) ? ['holder', 'number', 'validUntil'] : typeof type === 'string' && performanceTypes.has(type) ? ['client', 'amount', 'signedOn'] : [];

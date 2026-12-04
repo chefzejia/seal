@@ -166,6 +166,7 @@ export function createClientRuntime(
     cwd?: string;
     initialStamp?: string;
     sessionSignal?: string;
+    sessionBusy?: boolean;
     onChange(): void;
   }) {
     const onChangeRef = React.useRef(options.onChange);
@@ -176,12 +177,14 @@ export function createClientRuntime(
     const prevInitialStampRef = React.useRef<string | undefined>(
       options.initialStamp,
     );
+    const prevBusyRef = React.useRef<boolean>(options.sessionBusy === true);
     const targetKey = `${options.projectId ?? ""}|${options.cwd ?? ""}`;
     const prevTargetRef = React.useRef(targetKey);
     if (prevTargetRef.current !== targetKey) {
       prevTargetRef.current = targetKey;
       prevInitialStampRef.current = options.initialStamp;
       lastStampRef.current = options.initialStamp ?? null;
+      prevBusyRef.current = options.sessionBusy === true;
     } else if (
       options.initialStamp &&
       options.initialStamp !== prevInitialStampRef.current
@@ -229,14 +232,19 @@ export function createClientRuntime(
             inFlight = false;
           });
       };
-      const timer = window.setInterval(check, 2500);
+      const pollIntervalMs = options.sessionBusy ? 12000 : 3000;
+      const timer = window.setInterval(check, pollIntervalMs);
       const onFocus = () => check();
       const onVisibility = () => {
         if (document.visibilityState !== "hidden") check();
       };
       window.addEventListener("focus", onFocus);
       document.addEventListener("visibilitychange", onVisibility);
-      if (options.sessionSignal !== undefined) check();
+      const becameIdle = prevBusyRef.current && options.sessionBusy === false;
+      prevBusyRef.current = options.sessionBusy === true;
+      if (becameIdle || (!options.sessionBusy && options.sessionSignal !== undefined)) {
+        check();
+      }
       return () => {
         disposed = true;
         window.clearInterval(timer);
@@ -249,6 +257,7 @@ export function createClientRuntime(
       options.projectId,
       options.cwd,
       options.sessionSignal,
+      options.sessionBusy,
     ]);
   }
 

@@ -1235,16 +1235,18 @@ test("M42 workbench view models: buildOutlineView, filterOutlineRows ancestor pr
     ["n-tech", "n-tech-sub"],
   );
 
-  // Startup prompt comparison
+  // Startup prompt comparison (clean natural language for user chat bubbles)
   const outlineFirstPrompt = buildBidStartupPrompt({
     name: "测试项目",
     deadline: "2028-06-01",
     vaultId: "v1",
+    vaultName: "测试库",
     workflowMode: "outline_first",
     tenders: [{ copy: "tender/1.docx" }],
   });
-  assert.match(outlineFirstPrompt, /seal_outline\(action="save"\)/);
-  assert.match(outlineFirstPrompt, /严禁调用 `seal_doc_extract` 或 `seal_doc_edit`/);
+  assert.match(outlineFirstPrompt, /投标大纲/);
+  assert.match(outlineFirstPrompt, /测试库/);
+  assert.doesNotMatch(outlineFirstPrompt, /seal_outline|seal_doc_extract/);
 
   const directPrompt = buildBidStartupPrompt({
     name: "测试项目",
@@ -1253,8 +1255,8 @@ test("M42 workbench view models: buildOutlineView, filterOutlineRows ancestor pr
     workflowMode: "direct",
     tenders: [{ copy: "tender/1.docx" }],
   });
-  assert.match(directPrompt, /direct/);
-  assert.doesNotMatch(directPrompt, /严禁调用 `seal_doc_extract`/);
+  assert.match(directPrompt, /直接编制投标文件草稿/);
+  assert.doesNotMatch(directPrompt, /投标大纲|direct/);
 
   // Stage-2 execution & revision prompts
   const execPrompt = buildOutlineExecutionPrompt(
@@ -1262,17 +1264,18 @@ test("M42 workbench view models: buildOutlineView, filterOutlineRows ancestor pr
     modified,
     { digest: canonicalOutlineDigest(modified), confirmedAt: "2028-01-02T00:00:00Z" },
   );
-  assert.match(execPrompt, /seal_outline\(action="get"\)/);
-  assert.match(execPrompt, /renderedPages/);
-  assert.match(execPrompt, /C17/);
+  assert.match(execPrompt, /已确认「测试项目」的编制大纲/);
+  assert.match(execPrompt, /生成投标文件草稿/);
+  assert.doesNotMatch(execPrompt, /seal_outline|renderedPages|C17/);
 
   const revPrompt = buildOutlineRevisionPrompt(
     { name: "测试项目" },
     modified.nodes[5],
     "补充售后服务条款",
   );
-  assert.match(revPrompt, /n-tech/);
+  assert.match(revPrompt, /调整「测试项目」大纲里的/);
   assert.match(revPrompt, /补充售后服务条款/);
+  assert.doesNotMatch(revPrompt, /seal_outline/);
 
   // C17 reviewItems & reviewPage
   const results = emptyResults();

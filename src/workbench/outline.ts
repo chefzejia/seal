@@ -596,25 +596,11 @@ export function buildOutlineExecutionPrompt(
     vaultName?: string | null;
   },
   outline: OutlineDocument,
-  confirmation: { digest: string; confirmedAt: string },
+  _confirmation: { digest: string; confirmedAt: string },
 ): string {
   const volumeNames = outline.volumes.map((item) => item.name).join("、") || "默认分册";
   const includedCount = outline.nodes.filter((node) => node.included).length;
-  const vaultLine = project.vaultId
-    ? `企业知识库：${project.vaultName?.trim() ? `${project.vaultName.trim()}（${project.vaultId}）` : project.vaultId}`
-    : "当前为无知识库模式";
-  return [
-    "人已在工作台确认编制大纲，请进入阶段二，严格按确认版大纲编制投标文件草稿。",
-    `项目名称：${project.name}（截标日：${project.deadline}；${vaultLine}）`,
-    `确认大纲摘要：${confirmation.digest.slice(0, 16)}…（确认时间：${confirmation.confirmedAt}；规划分册：${volumeNames}；启用章节：${includedCount} 节）`,
-    "执行要求：",
-    "1. 请先调用 `seal_outline(action=\"get\")` 读入最新人工确认版大纲（含增删改后的章节、单节 `note` 批注、绑定的 KB 记录、以及人上传至 `materials/` 的文件与 `renderedPages`）。",
-    "2. 严格按确认分册与 `tenderSource.ranges` 调用 `seal_doc_extract` 建立分册草稿（跳过招标文件自身章节大标题，并仅保留大纲中 `included: true` 的章节）。",
-    "3. 处理疑似空白并撰写全部启用自拟章节，逐条落实单节 `note` 写作批注；仅对 `materialMissing: true` 且无绑定材料的节点留待定黄标占位，普通正文与常规格式保持白底。",
-    "4. 挂载全部已绑定知识库证据（`kb:<recordId>/<relPath>` 与 `{{record:...}}`）及大纲绑定的上传材料（单图或 PDF `renderedPages` 全部渲染页，一个不漏）。",
-    "5. 若模板含目录占位页，先清理占位提示再调用 `insert_toc` 生成/刷新带真实页码的原生目录，并调用 `seal_requirements(action=\"patch\")` 回写响应位置。",
-    "6. 反复运行 `seal_check` 直到 C17 大纲一致性缺口及其他 AI 可处理检查项清零，然后向人汇总交接。",
-  ].join("\n");
+  return `我已确认「${project.name}」的编制大纲（${volumeNames}，共 ${includedCount} 节），请按确认版大纲正式生成投标文件草稿。`;
 }
 
 /** Build a prompt asking AI to collaborate on revising one section or the overall outline. */
@@ -624,42 +610,26 @@ export function buildOutlineRevisionPrompt(
   instruction: string,
 ): string {
   const trimmed = instruction.trim();
-  const targetLine = node
-    ? `目标节点：分册「${node.volume}」 / 节点 ID \`${node.id}\` / 标题「${node.title}」（类型：${node.kind}）${node.note ? `；当前批注：${node.note}` : ""}`
-    : "目标范围：全局编制大纲";
-  return [
-    `请协助调整项目「${project.name}」的编制大纲（仅修改大纲，不要提取分册或改动草稿）。`,
-    targetLine,
-    `用户修改要求：${trimmed}`,
-    "请先调用 `seal_outline(action=\"get\")` 查看当前大纲与材料清单，再调用 `seal_outline(action=\"patch\")` 或 `seal_outline(action=\"save\")` 更新大纲并汇报调整结果，提醒人在工作台确认。",
-  ].join("\n");
+  return node
+    ? `请帮我调整「${project.name}」大纲里的「${node.title}」：${trimmed}（先只改大纲，暂不生成草稿）。`
+    : `请帮我调整「${project.name}」的编制大纲：${trimmed}（先只改大纲，暂不生成草稿）。`;
 }
 
 /** Build a concise chat prompt asking AI to place a mandatory KB entry into the right outline section. */
 export function buildMandatoryKbMountPrompt(
   item: MandatoryKbStatusItem,
-  options?: { projectName?: string },
+  _options?: { projectName?: string },
 ): string {
-  const projectPrefix = options?.projectName?.trim()
-    ? `项目「${options.projectName.trim()}」的`
-    : "当前项目的";
   const kindText =
     item.kind === "material"
       ? item.policy.reuseMode === "verbatim"
-        ? "写作素材（原文照搬）"
+        ? "写作素材·原文照搬"
         : "写作素材"
-      : "企业资料 / 证照记录";
+      : "企业证照资料";
   const applyWhenText = item.policy.applyWhen?.trim()
-    ? `；适用条件：${item.policy.applyWhen.trim()}`
+    ? `；${item.policy.applyWhen.trim()}`
     : "";
-  return [
-    `请协助将${projectPrefix}知识库必放条目挂载到合适的编制大纲章节（仅更新大纲，不要在人确认前提取分册或生成草稿）。`,
-    `必放条目：「${item.title}」（编号：${item.id}，类型：${kindText}${applyWhenText}）`,
-    "执行步骤：",
-    "1. 先调用 `seal_outline(action=\"get\")` 查看最新编制大纲；",
-    `2. 判断该条目最适合放进哪个启用章节，用 \`seal_outline(action="patch")\` 或 \`save\` 为该章节绑定 \`evidence: [{ source: "kb", ref: "${item.id}" }]\`（如无合适现有章节，可在非锁定区域新增对应章节节点；严禁修改已锁定固定格式节点的标题、分册或类型）；`,
-    "3. 完成后简短回复用户说明已将该条放进哪个章节，方便用户核对并确认大纲。",
-  ].join("\n");
+  return `请帮我把企业知识库里的必放资料「${item.title}」（${kindText}${applyWhenText}）放到大纲里合适的章节，先只调整大纲，暂不生成草稿。`;
 }
 
 /** Generate a unique valid outline node ID not colliding with existingIds. */

@@ -796,6 +796,7 @@ export async function checkOutlineConsistency(input: {
   workflowMode?: WorkflowMode;
   drafts: ReadonlyMap<string, Uint8Array>;
   draftParts?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
+  baseParts?: ReadonlyMap<string, ReadonlyMap<string, Uint8Array>>;
   ledger: BidLedger;
   kbRecordHasFiles?: ReadonlyMap<string, boolean>;
   kbMaterialIds?: ReadonlySet<string>;
@@ -1238,6 +1239,63 @@ export async function checkOutlineConsistency(input: {
       }
       excludedAncestorsById.set(exNode.id, ancestors);
     }
+
+    let baseHeadingCache:
+      | { ok: true; paras: VisibleBodyParagraphInfo[][] }
+      | { ok: false }
+      | null = null;
+    const baseVolumeHasHeading = (title: string): boolean | null => {
+      if (!baseHeadingCache) {
+        const bParts = input.baseParts?.get(volumeName);
+        const docEntry = bParts?.get("word/document.xml");
+        if (!bParts || !docEntry) {
+          baseHeadingCache = { ok: false };
+        } else {
+          try {
+            const baseDocXml = new TextDecoder("utf-8", { fatal: true }).decode(docEntry);
+            const baseStylesXml = resolveStylesPartXml(bParts, { strictMissingRel: true });
+            const baseProfilesResult = alternateContentProfiles(baseDocXml, baseStylesXml);
+            if (baseProfilesResult.kind !== "ok") {
+              baseHeadingCache = { ok: false };
+            } else {
+              const parasPerProfile: VisibleBodyParagraphInfo[][] = [];
+              let valid = true;
+              for (const prof of baseProfilesResult.profiles) {
+                const vis = parseStyleVisibility(prof.projectedStylesXml);
+                if (vis.kind !== "ok") {
+                  valid = false;
+                  break;
+                }
+                const errs: string[] = [];
+                const paras = visibleBodyNonTocParagraphInfos(
+                  baseDocXml,
+                  vis.visibility,
+                  prof.excludedSpans,
+                  [],
+                  errs,
+                );
+                if (errs.length > 0) {
+                  valid = false;
+                  break;
+                }
+                parasPerProfile.push(paras);
+              }
+              baseHeadingCache = valid
+                ? { ok: true, paras: parasPerProfile }
+                : { ok: false };
+            }
+          } catch {
+            baseHeadingCache = { ok: false };
+          }
+        }
+      }
+      if (!baseHeadingCache.ok) return null;
+      const variants = headingVariants(title);
+      if (variants.length === 0) return false;
+      return baseHeadingCache.paras.some((paras) =>
+        paras.some((para) => headingMatchesParagraph(para, variants)),
+      );
+    };
 
     for (const profile of profiles) {
       const {
@@ -2124,7 +2182,14 @@ export async function checkOutlineConsistency(input: {
         : node.title;
       const sectionSpan = sectionSpanByNodeId.get(node.id);
       const hasSection = sectionSpan !== undefined;
-      if (!hasSection) {
+      const isCoverOrHeadinglessTemplate =
+        node.kind === "template" &&
+        !node.expectedHeading?.trim() &&
+        (node.tenderSource?.ranges?.length ?? 0) > 0 &&
+        (childrenByParentId.get(node.id)?.length ?? 0) === 0 &&
+        paragraphInfos.length > 0 &&
+        baseVolumeHasHeading(node.title) === false;
+      if (!hasSection && !isCoverOrHeadinglessTemplate) {
         pushVolumeIssue({
           kind: "missing_section",
           draft: volumeName,

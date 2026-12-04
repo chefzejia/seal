@@ -889,8 +889,6 @@ export function createReviewViews(rt: ClientRuntime) {
           sessionEntry.status ?? null,
           sessionEntry.running ?? null,
           sessionEntry.busy ?? null,
-          sessionEntry.updatedAt ?? null,
-          sessionEntry.lastActivityAt ?? null,
         ])
       : "";
     const [pages, setPages] = React.useState<Record<string, number>>({}),
@@ -936,6 +934,7 @@ export function createReviewViews(rt: ClientRuntime) {
       initialStamp:
         review?.kind === "project" ? review.projectStamp : undefined,
       sessionSignal,
+      sessionBusy,
       onChange: resource.reload,
     });
     React.useEffect(() => {

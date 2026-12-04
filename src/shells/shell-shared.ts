@@ -39,6 +39,78 @@ export function createPathMutex(
   };
 }
 
+/** Fair readers-writer mutex per normalized path: readers share concurrently, writers exclude readers and writers. */
+export function createPathRwMutex(
+  normalizeKey: (root: string) => Promise<string> | string,
+): {
+  read<T>(root: string, operation: () => Promise<T>): Promise<T>;
+  write<T>(root: string, operation: () => Promise<T>): Promise<T>;
+} {
+  interface LockState {
+    readers: number;
+    writing: boolean;
+    waiters: Array<{ kind: "read" | "write"; wake: () => void }>;
+  }
+  const states = new Map<string, LockState>();
+  const getState = (key: string): LockState => {
+    let state = states.get(key);
+    if (!state) {
+      state = { readers: 0, writing: false, waiters: [] };
+      states.set(key, state);
+    }
+    return state;
+  };
+  const pump = (key: string, state: LockState) => {
+    while (state.waiters.length > 0) {
+      if (!state.writing && state.waiters[0].kind === "read") {
+        state.readers++;
+        state.waiters.shift()!.wake();
+        continue;
+      }
+      if (!state.writing && state.readers === 0 && state.waiters[0].kind === "write") {
+        state.writing = true;
+        state.waiters.shift()!.wake();
+      }
+      break;
+    }
+    if (!state.writing && state.readers === 0 && state.waiters.length === 0) {
+      states.delete(key);
+    }
+  };
+  return {
+    async read<T>(root: string, operation: () => Promise<T>): Promise<T> {
+      const key = await normalizeKey(root);
+      const state = getState(key);
+      if (state.writing || state.waiters.length > 0) {
+        await new Promise<void>((resolve) => state.waiters.push({ kind: "read", wake: resolve }));
+      } else {
+        state.readers++;
+      }
+      try {
+        return await operation();
+      } finally {
+        state.readers--;
+        pump(key, state);
+      }
+    },
+    async write<T>(root: string, operation: () => Promise<T>): Promise<T> {
+      const key = await normalizeKey(root);
+      const state = getState(key);
+      if (state.writing || state.readers > 0 || state.waiters.length > 0) {
+        await new Promise<void>((resolve) => state.waiters.push({ kind: "write", wake: resolve }));
+      } else {
+        state.writing = true;
+      }
+      try {
+        return await operation();
+      } finally {
+        state.writing = false;
+        pump(key, state);
+      }
+    },
+  };
+}
+
 export const BASIC_IMAGE_MIMES: Readonly<Record<string, string>> = {
   ".png": "image/png",
   ".jpg": "image/jpeg",

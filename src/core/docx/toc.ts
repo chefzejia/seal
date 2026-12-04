@@ -780,6 +780,7 @@ export function applyInsertToc(
   }
   const widthTwips = layoutBox(documentXml, insertDocOffset, { stylesXml, paragraph: false }).width / 635;
   const tabPos = Math.max(1440, Math.floor(widthTwips));
+  const rightIndent = Math.min(480, Math.max(0, Math.floor(tabPos / 6)));
   const minLevel = Math.min(...entries.map(entry => entry.level));
   const baseRunPr = extractBaseTocRunPr(documentXml, stylesXml, anchorBlock.xml);
   const pageText = options.placeholderPage ?? '';
@@ -787,7 +788,7 @@ export function applyInsertToc(
   const tocParagraphsList = entries.map((entry, idx) => {
     const indent = (entry.level - minLevel) * 420;
     const attachSectPr = !preservedSuffixPara && idx === entries.length - 1 ? preservedSectPr : '';
-    const pPr = `<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="${tabPos}"/></w:tabs><w:spacing w:before="20" w:after="20" w:line="280" w:lineRule="auto"/><w:ind w:left="${indent}"/><w:jc w:val="left"/><w:outlineLvl w:val="9"/>${attachSectPr}</w:pPr>`;
+    const pPr = `<w:pPr><w:tabs><w:tab w:val="right" w:leader="dot" w:pos="${tabPos}"/></w:tabs><w:spacing w:before="20" w:after="20" w:line="280" w:lineRule="auto"/><w:ind w:left="${indent}" w:right="${rightIndent}"/><w:jc w:val="left"/><w:outlineLvl w:val="9"/>${attachSectPr}</w:pPr>`;
     const outerBegin =
       idx === 0
         ? `<w:r><w:fldChar w:fldCharType="begin"/></w:r><w:r><w:instrText xml:space="preserve"> TOC \\o "1-${effectiveMaxLevel}" \\h \\z \\u </w:instrText></w:r><w:r><w:fldChar w:fldCharType="separate"/></w:r>`

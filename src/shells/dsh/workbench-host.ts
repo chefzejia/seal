@@ -5,10 +5,13 @@ import { createHash, randomUUID } from "node:crypto";
 import type { HostPort } from "../../core/host.js";
 import {
   clearTypographyFile,
+  computeProjectStamp,
   executeProjectCommand,
   executeProjectCommandUnlocked,
+  invalidateProjectSnapshotCache,
   readProjectSnapshot,
   serializedProject,
+  serializedProjectRead,
   writeOutlineFile,
 } from "../project-service.js";
 import { executeKbCommand } from "../kb-command-service.js";
@@ -70,7 +73,6 @@ import { auditImageLayout } from "../../core/docx/layout.js";
 import { sealCopyRanges, sealRanges } from "../../core/docx/seal-ranges.js";
 import { resolveAddress } from "../../core/docx/addresses.js";
 import { editableText } from "../../core/docx/visible-surgery.js";
-import { sha256Hex } from "../../core/docx/zip.js";
 import type { Difference } from "../../core/docx/compare.js";
 import {
   reviewItems,
@@ -91,6 +93,8 @@ import {
 
 type Snapshot = Awaited<ReturnType<typeof readProjectSnapshot>>;
 const encoder = new TextEncoder();
+const nativeSha256Hex = (data: Uint8Array | string) =>
+  createHash("sha256").update(data).digest("hex");
 const decode = (bytes: Uint8Array) =>
   new TextDecoder("utf-8", { fatal: true }).decode(bytes);
 const message = (error: unknown) =>
@@ -311,144 +315,7 @@ export class WorkbenchHost {
   }
 
   private async computeProjectStamp(root: string): Promise<string> {
-    const statTag = async (label: string, target: string): Promise<string> => {
-      try {
-        const st = await fs.stat(target);
-        return `${label}:${st.size}:${Math.trunc(st.mtimeMs)}`;
-      } catch (error) {
-        if ((error as NodeJS.ErrnoException).code === "ENOENT")
-          return `${label}:-`;
-        return `${label}:err`;
-      }
-    };
-    const MAX_DEPTH = 64;
-    const MAX_ENTRIES = 100_000;
-    const dirTag = async (label: string, dir: string): Promise<string> => {
-      const hasher = createHash("sha256");
-      const visitedDirs = new Set<string>();
-      let count = 0;
-      let truncated = false;
-      const pushEntry = (token: string) => {
-        hasher.update(token);
-        hasher.update("\0");
-      };
-      const walk = async (
-        prefix: string,
-        currentDir: string,
-        depth: number,
-      ): Promise<void> => {
-        let dirStat;
-        try {
-          dirStat = await fs.lstat(currentDir);
-        } catch (error) {
-          pushEntry(
-            (error as NodeJS.ErrnoException).code === "ENOENT"
-              ? `${prefix}:-`
-              : `${prefix}:err`,
-          );
-          return;
-        }
-        if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
-          pushEntry(`${prefix}:non-dir:${dirStat.size}:${Math.trunc(dirStat.mtimeMs)}`);
-          return;
-        }
-        const dirKey = `${dirStat.dev}:${dirStat.ino}`;
-        if (visitedDirs.has(dirKey)) {
-          pushEntry(`${prefix}:cycle`);
-          return;
-        }
-        visitedDirs.add(dirKey);
-
-        let names: string[];
-        try {
-          names = (await fs.readdir(currentDir)).sort();
-        } catch (error) {
-          pushEntry(
-            (error as NodeJS.ErrnoException).code === "ENOENT"
-              ? `${prefix}:-`
-              : `${prefix}:err`,
-          );
-          return;
-        }
-        for (const name of names) {
-          if (count >= MAX_ENTRIES) {
-            truncated = true;
-            break;
-          }
-          count++;
-          const rel = `${prefix}/${name}`;
-          const full = path.join(currentDir, name);
-          try {
-            const st = await fs.lstat(full);
-            if (st.isSymbolicLink()) {
-              pushEntry(`${rel}:link:${st.size}:${Math.trunc(st.mtimeMs)}`);
-            } else if (st.isDirectory()) {
-              if (depth >= MAX_DEPTH) {
-                truncated = true;
-                pushEntry(`${rel}:dir-depth-limit`);
-              } else {
-                pushEntry(`${rel}:dir`);
-                await walk(rel, full, depth + 1);
-              }
-            } else {
-              pushEntry(`${rel}:${st.size}:${Math.trunc(st.mtimeMs)}`);
-            }
-          } catch (error) {
-            pushEntry(
-              (error as NodeJS.ErrnoException).code === "ENOENT"
-                ? `${rel}:-`
-                : `${rel}:err`,
-            );
-          }
-        }
-      };
-      await walk(label, dir, 0);
-      if (truncated) {
-        pushEntry(`${label}:unbounded:${randomUUID()}`);
-      }
-      return `${label}:${hasher.digest("hex")}`;
-    };
-    const anchorPath = await this.host.ledgerAnchorPath?.(root, false);
-    let linkedVaultId: string | null = null;
-    try {
-      const rawProject = JSON.parse(
-        await fs.readFile(path.join(root, "seal-project.json"), "utf8"),
-      ) as { vaultId?: unknown };
-      if (typeof rawProject?.vaultId === "string" && rawProject.vaultId.trim()) {
-        linkedVaultId = rawProject.vaultId.trim();
-      }
-    } catch {
-      /* Ignore unreadable project metadata; project statTag captures changes. */
-    }
-    let kbTags: Promise<string>[] = [];
-    if (linkedVaultId && /^[\p{L}\p{N}-]+$/u.test(linkedVaultId)) {
-      try {
-        const kbRoot = knowledgeBasesRoot();
-        const vaultDir = path.join(kbRoot, linkedVaultId);
-        kbTags = [
-          statTag("kb-meta", path.join(vaultDir, "vault.json")),
-          statTag("kb-subject", path.join(vaultDir, "subject.md")),
-          statTag("kb-log", path.join(vaultDir, "log.jsonl")),
-        ];
-      } catch {
-        kbTags = [Promise.resolve("kb:err")];
-      }
-    }
-    const parts = await Promise.all([
-      statTag("project", path.join(root, "seal-project.json")),
-      statTag("ledger", path.join(root, "ledger.json")),
-      statTag("outline", path.join(root, "outline.json")),
-      statTag("typography", path.join(root, "typography.json")),
-      statTag("requirements", path.join(root, "requirements.json")),
-      statTag("binding", path.join(root, "ui-binding.json")),
-      statTag("export", path.join(root, "final", "export.json")),
-      anchorPath ? statTag("anchor", anchorPath) : Promise.resolve("anchor:-"),
-      dirTag("draft", path.join(root, "draft")),
-      dirTag("materials", path.join(root, "materials")),
-      dirTag("final", path.join(root, "final")),
-      ...kbTags,
-    ]);
-    return sha256Hex(encoder.encode(parts.join("|")));
+    return computeProjectStamp(this.host, root);
   }
 
   async projectStamp(input: Record<string, unknown>) {
@@ -504,7 +371,7 @@ export class WorkbenchHost {
       async (id): Promise<Record<string, unknown>> => {
         try {
           const root = await this.projectRoot(id);
-          const snapshot = await serializedProject(root, () =>
+          const snapshot = await serializedProjectRead(root, () =>
             readProjectSnapshot(this.host, root),
           );
           const binding = await readBinding(root);
@@ -689,6 +556,7 @@ export class WorkbenchHost {
         data: encoder.encode(JSON.stringify(binding)),
       },
     ]);
+    invalidateProjectSnapshotCache(root);
     return binding;
   }
 
@@ -697,7 +565,7 @@ export class WorkbenchHost {
     if (!selected) return { kind: "not_project" as const };
     const id = required(selected, "项目");
     const root = await this.projectRoot(id);
-    return serializedProject(root, async () => {
+    return serializedProjectRead(root, async () => {
       const snapshot = await readProjectSnapshot(this.host, root),
         items = await itemsFor(snapshot);
       let exported: { revision: string; files: string[] } | null = null;
@@ -747,7 +615,7 @@ export class WorkbenchHost {
     const root = await this.projectRoot(id);
     const offset = input.offset === undefined ? 0 : Number(input.offset);
     const limit = input.limit === undefined ? 25 : Number(input.limit);
-    return serializedProject(root, async () => {
+    return serializedProjectRead(root, async () => {
       const snapshot = await readProjectSnapshot(this.host, root);
       const view = buildRequirementsView({
         state: snapshot.requirements,
@@ -792,7 +660,7 @@ export class WorkbenchHost {
     const draft = required(input.draft, "分册");
     const address = required(input.address, "响应地址");
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error(
           "版本冲突：草稿、要求清单或资料已变化。输入已保留，请刷新后重新核对。",
@@ -810,7 +678,7 @@ export class WorkbenchHost {
       if (!requirement) throw new Error("要求不存在，请刷新后重试");
       const volume = snapshot.volumes.find((item) => item.name === draft);
       if (!volume) throw new Error("分册不存在");
-      if (snapshot.ledger.drafts[draft] !== sha256Hex(volume.draft)) {
+      if (snapshot.ledger.drafts[draft] !== nativeSha256Hex(volume.draft)) {
         throw new Error("草稿在 Seal 之外发生变化，不能签发覆盖标记");
       }
       const xml = decode(
@@ -849,7 +717,7 @@ export class WorkbenchHost {
   async act(input: Record<string, unknown>) {
     const root = await this.projectRoot(input.projectId);
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== input.revision)
         throw new Error(
           "版本冲突：草稿或资料已变化。输入已保留，请刷新后重新核对。",
@@ -1016,7 +884,7 @@ export class WorkbenchHost {
   async finalize(input: Record<string, unknown>) {
     const root = await this.projectRoot(input.projectId);
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== input.revision)
         throw new Error("版本冲突，请重新检查后导出");
       if (!snapshot.ready || !snapshot.secret)
@@ -1085,13 +953,13 @@ export class WorkbenchHost {
   async preview(input: Record<string, unknown>) {
     const root = await this.projectRoot(input.projectId),
       name = identifier(input.draft);
-    const snapshot = await serializedProject(root, () =>
+    const snapshot = await serializedProjectRead(root, () =>
       readProjectSnapshot(this.host, root),
     );
     const volume = snapshot.volumes.find((volume) => volume.name === name);
     if (!volume || !this.host.renderDocxPages)
       throw new Error("分册或宿主渲染能力不可用");
-    const digest = sha256Hex(volume.draft),
+    const digest = nativeSha256Hex(volume.draft),
       directory = path.join(root, "review", `${name}-${digest}`);
     await fs.mkdir(directory, { recursive: true });
     const copied = path.join(directory, "preview.docx");
@@ -1100,7 +968,7 @@ export class WorkbenchHost {
       copied,
       path.join(directory, "pages"),
     );
-    const current = await serializedProject(root, () =>
+    const current = await serializedProjectRead(root, () =>
       readProjectSnapshot(this.host, root),
     );
     if (current.revision !== snapshot.revision)
@@ -1160,7 +1028,7 @@ export class WorkbenchHost {
       };
     }
     const draft = identifier(input.draft),
-      snapshot = await serializedProject(root, () =>
+      snapshot = await serializedProjectRead(root, () =>
         readProjectSnapshot(this.host, root),
       );
     if (!snapshot.project.drafts.includes(draft)) throw new Error("分册不存在");
@@ -1184,8 +1052,8 @@ export class WorkbenchHost {
     };
   }
 
-  private async readOutlineGetUnlocked(root: string, projectId: string) {
-    const snapshot = await readProjectSnapshot(this.host, root);
+  private async readOutlineGetUnlocked(root: string, projectId: string, cache = true) {
+    const snapshot = await readProjectSnapshot(this.host, root, { cache });
     const binding = await readBinding(root);
     const vaultName = await this.resolveVaultName(snapshot.project.vaultId);
     const confirmedAt = snapshot.outlineConfirmation.valid
@@ -1233,7 +1101,7 @@ export class WorkbenchHost {
     if (!selected) return { kind: "not_project" as const };
     const id = required(selected, "项目");
     const root = await this.projectRoot(id);
-    return serializedProject(root, () => this.readOutlineGetUnlocked(root, id));
+    return serializedProjectRead(root, () => this.readOutlineGetUnlocked(root, id, true));
   }
 
   async outlineSave(input: Record<string, unknown>) {
@@ -1265,7 +1133,7 @@ export class WorkbenchHost {
       throw new Error("保存大纲必须提供 volumes 与 nodes");
     }
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error(
           "版本冲突：大纲、草稿或资料已变化。当前编辑已保留，请刷新后核对。",
@@ -1315,7 +1183,7 @@ export class WorkbenchHost {
         snapshot.project,
         validated.outline,
       );
-      return this.readOutlineGetUnlocked(root, id);
+      return this.readOutlineGetUnlocked(root, id, false);
     });
   }
 
@@ -1365,7 +1233,7 @@ export class WorkbenchHost {
         : path.basename(rawFilePath);
 
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error(
           "版本冲突：大纲、草稿或资料已变化。请刷新后重新上传。",
@@ -1529,7 +1397,7 @@ export class WorkbenchHost {
             .catch(() => {});
         }
 
-        const refreshed = await this.readOutlineGetUnlocked(root, id);
+        const refreshed = await this.readOutlineGetUnlocked(root, id, false);
         return {
           ...refreshed,
           sessionBinding: refreshed.binding,
@@ -1552,7 +1420,7 @@ export class WorkbenchHost {
     const kbId = required(input.kbId, "知识库记录编号");
     const expectedKbRevision = required(input.expectedKbRevision, "记录修订版本");
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       const vaultId = snapshot.project.vaultId;
       if (!vaultId) {
         throw new Error("当前项目未关联企业知识库");
@@ -1562,12 +1430,13 @@ export class WorkbenchHost {
       await serializedKnowledgeBase(kbRoot, async () => {
         const kb = new KnowledgeBase(this.host, kbRoot);
         const current = await kb.get(vaultId, "record", kbId);
-        if (sha256Hex(JSON.stringify(current)) !== expectedKbRevision) {
+        if (nativeSha256Hex(JSON.stringify(current)) !== expectedKbRevision) {
           throw new Error("版本冲突：知识库记录已变化，请刷新后重新核实");
         }
         await kb.verify(vaultId, "record", kbId, []);
       });
-      return this.readOutlineGetUnlocked(root, id);
+      invalidateProjectSnapshotCache();
+      return this.readOutlineGetUnlocked(root, id, false);
     });
   }
 
@@ -1584,7 +1453,7 @@ export class WorkbenchHost {
       throw new Error("材料路径不安全");
     }
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error("版本冲突：大纲或资料已变化，请刷新后重试");
       }
@@ -1677,7 +1546,7 @@ export class WorkbenchHost {
         );
         throw outlineError;
       }
-      const refreshed = await this.readOutlineGetUnlocked(root, id);
+      const refreshed = await this.readOutlineGetUnlocked(root, id, false);
       return { ...refreshed, syncedKbId: createdRecord.id };
     });
   }
@@ -1707,7 +1576,7 @@ export class WorkbenchHost {
       "修订版本",
     );
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error(
           "版本冲突：大纲、草稿或资料已变化。请刷新后重新核对并确认。",
@@ -1769,7 +1638,7 @@ export class WorkbenchHost {
       "修订版本",
     );
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error(
           "版本冲突：项目排版规范、草稿或资料已变化。请刷新后再试。",
@@ -1813,7 +1682,7 @@ export class WorkbenchHost {
     }
     const unbindFromOutline = input.unbindFromOutline === true;
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error(
           "版本冲突：大纲、草稿或资料已变化。请刷新后重试。",
@@ -1937,7 +1806,7 @@ export class WorkbenchHost {
           ? [{ path: outlineTarget, data: encoder.encode(serializedOutline) }]
           : [],
       );
-      return this.readOutlineGetUnlocked(root, id);
+      return this.readOutlineGetUnlocked(root, id, false);
     });
   }
 
@@ -1965,7 +1834,7 @@ export class WorkbenchHost {
     );
     const kbId = required(input.kbId, "知识库条目编号").trim();
     return serializedProject(root, async () => {
-      const snapshot = await readProjectSnapshot(this.host, root);
+      const snapshot = await readProjectSnapshot(this.host, root, { cache: false });
       if (snapshot.revision !== expectedRevision) {
         throw new Error(
           "版本冲突：大纲、草稿或资料已变化。请刷新后重试。",
@@ -1980,7 +1849,7 @@ export class WorkbenchHost {
         throw new Error("该条目当前未被排除");
       }
       await this.persistSealedLedger(root, snapshot.anchor.path, ledger, snapshot.secret);
-      return this.readOutlineGetUnlocked(root, id);
+      return this.readOutlineGetUnlocked(root, id, false);
     });
   }
 
@@ -2103,6 +1972,7 @@ export class WorkbenchHost {
         throw kbError;
       }
     });
+    invalidateProjectSnapshotCache();
     return { kbRoot, record, kbTitle };
   }
 
@@ -2119,6 +1989,7 @@ export class WorkbenchHost {
         "human",
       );
     }).catch(() => {});
+    invalidateProjectSnapshotCache();
   }
 
   async kb(input: Record<string, unknown>) {
@@ -2186,7 +2057,7 @@ export class WorkbenchHost {
         if (!["subject", "record"].includes(kind))
           throw new Error("该资料不能核实");
         const current = await kb.get(vaultId, kind, id);
-        if (sha256Hex(JSON.stringify(current)) !== input.revision)
+        if (nativeSha256Hex(JSON.stringify(current)) !== input.revision)
           throw new Error("资料已变化，请重新核对后核实");
         const fields = input.fields;
         if (
@@ -2194,7 +2065,9 @@ export class WorkbenchHost {
           fields.some((field) => typeof field !== "string")
         )
           throw new Error("核实字段无效");
-        return kb.verify(vaultId, kind, id, fields as string[]);
+        const verified = await kb.verify(vaultId, kind, id, fields as string[]);
+        invalidateProjectSnapshotCache();
+        return verified;
       });
     if (action === "detail") {
       const kind = required(input.kind, "资料类型") as KbKind;
@@ -2205,7 +2078,7 @@ export class WorkbenchHost {
         kind,
         required(input.id, "资料编号"),
       );
-      return { entry, revision: sha256Hex(JSON.stringify(entry)) };
+      return { entry, revision: nativeSha256Hex(JSON.stringify(entry)) };
     }
     if (action === "ingest")
       return executeKbCommand(this.host, {
@@ -2230,7 +2103,7 @@ export class WorkbenchHost {
           throw new Error("资料修改参数无效");
         const kb = new KnowledgeBase(this.host, root),
           current = await kb.get(vaultId, data.kind, data.id);
-        if (sha256Hex(JSON.stringify(current)) !== input.revision)
+        if (nativeSha256Hex(JSON.stringify(current)) !== input.revision)
           throw new Error("版本冲突：资料已变化，请重新核对后保存");
         const sanitizedFields: Record<string, unknown> = {};
         for (const [fieldKey, fieldValue] of Object.entries(data.fields ?? {})) {
@@ -2242,7 +2115,9 @@ export class WorkbenchHost {
           }
           sanitizedFields[fieldKey] = fieldValue;
         }
-        return kb.save(vaultId, { ...data, fields: sanitizedFields }, "human");
+        const saved = await kb.save(vaultId, { ...data, fields: sanitizedFields }, "human");
+        invalidateProjectSnapshotCache();
+        return saved;
       });
     if (action === "set_policy" || action === "batch_set_policy") {
       const parsePolicyInput = (
@@ -2310,11 +2185,12 @@ export class WorkbenchHost {
         return serializedKnowledgeBase(root, async () => {
           const kb = new KnowledgeBase(this.host, root);
           const current = await kb.get(vaultId, kind, id);
-          if (sha256Hex(JSON.stringify(current)) !== revision) {
+          if (nativeSha256Hex(JSON.stringify(current)) !== revision) {
             throw new Error("版本冲突：资料已变化，请刷新后重试");
           }
           const updated = await kb.setPolicy(vaultId, kind, id, nextPolicy);
-          return { entry: updated, revision: sha256Hex(JSON.stringify(updated)) };
+          invalidateProjectSnapshotCache();
+          return { entry: updated, revision: nativeSha256Hex(JSON.stringify(updated)) };
         });
       }
       const rawItems = input.items;
@@ -2340,9 +2216,11 @@ export class WorkbenchHost {
         requireInclusion: false,
         hasRecordTarget: items.some((item) => item.kind === "record"),
       });
-      return serializedKnowledgeBase(root, () =>
-        new KnowledgeBase(this.host, root).batchSetPolicy(vaultId, items, nextPolicy),
-      );
+      return serializedKnowledgeBase(root, async () => {
+        const updated = await new KnowledgeBase(this.host, root).batchSetPolicy(vaultId, items, nextPolicy);
+        invalidateProjectSnapshotCache();
+        return updated;
+      });
     }
     if (action === "batch_verify") {
       const rawIds = input.ids;
@@ -2354,15 +2232,19 @@ export class WorkbenchHost {
         throw new Error("请先选择要人工核实的证据记录");
       }
       const ids = (rawIds as string[]).map((id) => id.trim());
-      return serializedKnowledgeBase(root, () =>
-        new KnowledgeBase(this.host, root).batchVerify(vaultId, ids),
-      );
+      return serializedKnowledgeBase(root, async () => {
+        const updated = await new KnowledgeBase(this.host, root).batchVerify(vaultId, ids);
+        invalidateProjectSnapshotCache();
+        return updated;
+      });
     }
     if (action === "delete_batch") {
       const batchId = required(input.batchId, "批次");
-      return serializedKnowledgeBase(root, async () =>
-        new KnowledgeBase(this.host, root).deleteBatch(vaultId, batchId),
-      );
+      return serializedKnowledgeBase(root, async () => {
+        const updated = await new KnowledgeBase(this.host, root).deleteBatch(vaultId, batchId);
+        invalidateProjectSnapshotCache();
+        return updated;
+      });
     }
     if (action === "delete_entry") {
       const kind = required(input.kind, "资料类型");
@@ -2374,10 +2256,12 @@ export class WorkbenchHost {
       return serializedKnowledgeBase(root, async () => {
         const kb = new KnowledgeBase(this.host, root);
         const current = await kb.get(vaultId, kind, id);
-        if (sha256Hex(JSON.stringify(current)) !== revision) {
+        if (nativeSha256Hex(JSON.stringify(current)) !== revision) {
           throw new Error("版本冲突：资料已变化，请刷新后重试");
         }
-        return kb.deleteEntry(vaultId, kind, id, "human");
+        const deleted = await kb.deleteEntry(vaultId, kind, id, "human");
+        invalidateProjectSnapshotCache();
+        return deleted;
       });
     }
     if (action === "delete_vault") {
@@ -2477,6 +2361,7 @@ export class WorkbenchHost {
           );
         }
         await fs.rm(physicalTarget, { recursive: true, force: false });
+        invalidateProjectSnapshotCache();
         return { deleted: true, vaultId };
       });
     }

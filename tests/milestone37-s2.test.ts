@@ -33,12 +33,11 @@ test("m37-s2 item 1 & 5: startup and classify prompts include readable vaultName
       { source: "备份.rar", reason: "不支持的文件类型（.rar）" },
     ],
   });
-  assert.match(classifyWithSkipped, /seal-kb/);
-  assert.match(classifyWithSkipped, /星河智联摸底测试库（ID: kb-12345678-aaaa-bbbb-cccc-1234567890ab）/);
-  assert.match(classifyWithSkipped, /batch-9999/);
+  assert.match(classifyWithSkipped, /星河智联摸底测试库/);
+  assert.match(classifyWithSkipped, /整理分类并入库/);
   assert.match(classifyWithSkipped, /无关压缩包\.zip（不支持的文件类型（\.zip））/);
   assert.match(classifyWithSkipped, /备份\.rar（不支持的文件类型（\.rar））/);
-  assert.match(classifyWithSkipped, /告知用户/);
+  assert.doesNotMatch(classifyWithSkipped, /seal_kb_|batchId=|vaultId=/);
 
   const classifyWithoutSkipped = buildKbClassifyPrompt({
     vaultId: "kb-12345678",
@@ -56,7 +55,8 @@ test("m37-s2 item 1 & 5: startup and classify prompts include readable vaultName
     vaultName: "星河智联摸底测试库",
     tenders: [{ copy: "tender/1.docx" }],
   });
-  assert.match(bidWithVaultName, /关联企业知识库：星河智联摸底测试库（ID: kb-12345678/);
+  assert.match(bidWithVaultName, /关联知识库：星河智联摸底测试库/);
+  assert.doesNotMatch(bidWithVaultName, /kb-12345678/);
 });
 
 function syntheticCreditCode(prefix17 = "91110000000000000"): string {

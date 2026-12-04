@@ -192,6 +192,10 @@ export async function readZip(zipBytes: Uint8Array): Promise<Map<string, Uint8Ar
   return entries;
 }
 
+const PRECOMPRESSED_ZIP_EXTENSIONS = new Set([
+  'jpg', 'jpeg', 'png', 'gif', 'webp', 'avif', 'heic', 'heif', 'zip', 'gz', 'pdf', 'woff2',
+]);
+
 export async function writeZip(entries: Map<string, Uint8Array>): Promise<Uint8Array> {
   const encoder = new TextEncoder();
   const localParts: Uint8Array[] = [];
@@ -202,8 +206,11 @@ export async function writeZip(entries: Map<string, Uint8Array>): Promise<Uint8A
   for (const [name, rawData] of entries.entries()) {
     const nameBytes = encoder.encode(name);
     const crc = crc32(rawData);
-    const compData = await deflateRaw(rawData);
-    const method = 8;
+    const dot = name.lastIndexOf('.');
+    const ext = dot >= 0 ? name.slice(dot + 1).toLowerCase() : '';
+    const storeUncompressed = PRECOMPRESSED_ZIP_EXTENSIONS.has(ext);
+    const compData = storeUncompressed ? rawData : await deflateRaw(rawData);
+    const method = storeUncompressed ? 0 : 8;
 
     const localHeader = new Uint8Array(30 + nameBytes.length);
     const lv = new DataView(localHeader.buffer);

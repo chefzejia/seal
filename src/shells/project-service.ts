@@ -1,4 +1,5 @@
-import { lstat, readdir, readFile, realpath, unlink } from "node:fs/promises";
+import { createHash, randomUUID } from "node:crypto";
+import { lstat, readdir, readFile, realpath, stat, unlink } from "node:fs/promises";
 import * as path from "node:path";
 import type { HostPort } from "../core/host.js";
 import {
@@ -46,14 +47,7 @@ import {
 } from "../core/docx/read-document.js";
 import type { ExtractionRange } from "../core/docx/range-extraction.js";
 import { markdownImageTokens } from "../core/docx/markdown.js";
-import {
-  TYPOGRAPHY_FORMAT,
-  parseTypographySpec,
-  validateTypographySpec,
-  type TypographySpec,
-  type TypographyState,
-} from "../core/docx/typography.js";
-import { sha256Hex } from "../core/docx/zip.js";
+import { parseTypographySpec, TYPOGRAPHY_FORMAT, validateTypographySpec, type TypographySpec, type TypographyState } from "../core/docx/typography.js";
 import {
   entryPolicy,
   isValidSourceDocxPath,
@@ -113,12 +107,34 @@ import {
   type OutlineKbRecordSummary,
 } from "../workbench/outline.js";
 import { assertOutputIsolation } from "./output-isolation.js";
-import { BASIC_IMAGE_EXTS, createPathMutex, OUTLINE_IMAGE_EXTENSIONS } from "./shell-shared.js";
+import { BASIC_IMAGE_EXTS, createPathRwMutex, OUTLINE_IMAGE_EXTENSIONS } from "./shell-shared.js";
 
-/** Tools, CLI, and owner UI share this mutex queue per resolved physical project directory. */
-export const serializedProject = createPathMutex((root) =>
+function nativeSha256Hex(data: Uint8Array | string): string {
+  return createHash("sha256").update(data).digest("hex");
+}
+
+/** Tools, CLI, and owner UI share this readers-writer lock per resolved physical project directory. */
+const projectRwMutex = createPathRwMutex((root) =>
   physicalProjectPath(path.resolve(root)),
 );
+
+/** Shared read lock allows concurrent read-only snapshots, checks, and UI polling without writer starvation. */
+export const serializedProjectRead = projectRwMutex.read;
+
+/** Exclusive write lock serializes mutations and clears any cached snapshots around the write boundary. */
+export async function serializedProject<T>(
+  root: string,
+  operation: () => Promise<T>,
+): Promise<T> {
+  return projectRwMutex.write(root, async () => {
+    invalidateProjectSnapshotCache(root);
+    try {
+      return await operation();
+    } finally {
+      invalidateProjectSnapshotCache(root);
+    }
+  });
+}
 
 async function physicalProjectPath(root: string): Promise<string> {
   try {
@@ -290,7 +306,7 @@ async function resolveOutlineMaterialStates(
             const normalized = host.normalizeImage
               ? await host.normalizeImage(rawBytes, page)
               : rawBytes;
-            expectedImageHashes.push(sha256Hex(normalized));
+            expectedImageHashes.push(nativeSha256Hex(normalized));
           } catch {
             missingPages.push(page);
           }
@@ -315,7 +331,7 @@ async function resolveOutlineMaterialStates(
             exists: true,
             readable: true,
             kind: "image",
-            expectedImageHashes: [sha256Hex(normalized)],
+            expectedImageHashes: [nativeSha256Hex(normalized)],
           });
         } catch (error) {
           states.set(binding.ref, {
@@ -424,7 +440,7 @@ async function registeredTenderSources(
   for (const tender of project.tenders) {
     try {
       const bytes = await readFile(await existing(root, tender.copy));
-      if (ledger.tenders?.[tender.copy] === sha256Hex(bytes))
+      if (ledger.tenders?.[tender.copy] === nativeSha256Hex(bytes))
         sources.set(tender.copy, bytes);
     } catch {
       /* A registered but unavailable source is reported by C14 or save validation. */
@@ -599,7 +615,7 @@ async function computeMaterialContentDigest(
     } else {
       try {
         const bytes = await readSafeVaultSourceDocx(host, physicalVaultRoot, rawSourceDocx, material.id);
-        sourceDocxSha256 = sha256Hex(bytes);
+        sourceDocxSha256 = nativeSha256Hex(bytes);
       } catch {
         sourceDocxSha256 = "missing_or_unreadable";
       }
@@ -742,7 +758,7 @@ async function loadFactContext(
             ? { number: record.fields.number }
             : {}),
           policy,
-          revision: sha256Hex(JSON.stringify(entryForRevision)),
+          revision: nativeSha256Hex(JSON.stringify(entryForRevision)),
         });
       }
       for (const material of health.materials ?? []) {
@@ -1216,7 +1232,7 @@ async function resolveOperations(
             kbId: material.id,
             kbKind: "material",
             sourceDigest: kbEntryContentDigest(material, {
-              sourceDocxSha256: sha256Hex(sourceDocxBytes),
+              sourceDocxSha256: nativeSha256Hex(sourceDocxBytes),
             }),
             mode: "docx",
             sourceDocxBytes,
@@ -1276,7 +1292,7 @@ async function resolveOperations(
           );
           copyImages.push(resolvedImg.bytes);
           mediaSources.push(resolvedImg.source);
-          mediaHashes.push(sha256Hex(resolvedImg.bytes));
+          mediaHashes.push(nativeSha256Hex(resolvedImg.bytes));
           add(operation as AgentEdit, {
             value: "",
             sources: [resolvedImg.source],
@@ -1696,7 +1712,7 @@ async function resolveOutlineKbMediaStates(
         const normalized = host.normalizeImage
           ? await host.normalizeImage(stored, relative)
           : stored;
-        hashes.push(sha256Hex(normalized));
+        hashes.push(nativeSha256Hex(normalized));
       } catch (error) {
         lastError =
           error instanceof Error ? error.message : `附件读取失败：${relative}`;
@@ -1721,7 +1737,257 @@ async function resolveOutlineKbMediaStates(
   return result;
 }
 
-export async function readProjectSnapshot(host: HostPort, root: string) {
+const MAX_SNAPSHOT_CACHE = 8;
+const hostCacheIds = new WeakMap<HostPort, number>();
+let nextHostCacheId = 1;
+let snapshotCacheEpoch = 0;
+const rootAliasToPhysical = new Map<string, string>();
+type ProjectSnapshot = Awaited<ReturnType<typeof computeProjectSnapshot>>;
+const snapshotCache = new Map<
+  string,
+  { physicalRoot: string; snapshot: ProjectSnapshot }
+>();
+const snapshotInFlight = new Map<
+  string,
+  { physicalRoot: string; promise: Promise<ProjectSnapshot> }
+>();
+
+function getHostCacheId(host: HostPort): number {
+  let id = hostCacheIds.get(host);
+  if (id === undefined) {
+    id = nextHostCacheId++;
+    hostCacheIds.set(host, id);
+  }
+  return id;
+}
+
+/** Clear cached snapshots for a project directory (or all projects when root is omitted). */
+export function invalidateProjectSnapshotCache(root?: string): void {
+  snapshotCacheEpoch++;
+  if (root === undefined) {
+    snapshotCache.clear();
+    snapshotInFlight.clear();
+    return;
+  }
+  const resolved = path.resolve(root);
+  const physical = rootAliasToPhysical.get(resolved);
+  if (!physical) {
+    snapshotCache.clear();
+    snapshotInFlight.clear();
+    return;
+  }
+  for (const [key, entry] of snapshotCache) {
+    if (entry.physicalRoot === physical || entry.physicalRoot === resolved) {
+      snapshotCache.delete(key);
+    }
+  }
+  for (const [key, entry] of snapshotInFlight) {
+    if (entry.physicalRoot === physical || entry.physicalRoot === resolved) {
+      snapshotInFlight.delete(key);
+    }
+  }
+}
+
+/** Compute a sub-millisecond filesystem fingerprint covering project metadata, drafts, materials, exports, and linked KB state. */
+export async function computeProjectStamp(
+  host: HostPort,
+  root: string,
+): Promise<string> {
+  const statTag = async (label: string, target: string): Promise<string> => {
+    try {
+      const st = await stat(target, { bigint: true });
+      return `${label}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`;
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "ENOENT") {
+        return `${label}:-`;
+      }
+      return `${label}:err`;
+    }
+  };
+  const MAX_DEPTH = 64;
+  const MAX_ENTRIES = 100_000;
+  const dirTag = async (label: string, dir: string): Promise<string> => {
+    const hasher = createHash("sha256");
+    const visitedDirs = new Set<string>();
+    let count = 0;
+    let truncated = false;
+    const pushEntry = (token: string) => {
+      hasher.update(token);
+      hasher.update("\0");
+    };
+    const walk = async (
+      prefix: string,
+      currentDir: string,
+      depth: number,
+    ): Promise<void> => {
+      let dirStat;
+      try {
+        dirStat = await lstat(currentDir, { bigint: true });
+      } catch (error) {
+        pushEntry(
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+            ? `${prefix}:-`
+            : `${prefix}:err`,
+        );
+        return;
+      }
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) {
+        pushEntry(
+          `${prefix}:non-dir:${dirStat.size}:${dirStat.mtimeNs}:${dirStat.ctimeNs}:${dirStat.ino}`,
+        );
+        return;
+      }
+      const dirKey = `${dirStat.dev}:${dirStat.ino}`;
+      if (visitedDirs.has(dirKey)) {
+        pushEntry(`${prefix}:cycle`);
+        return;
+      }
+      visitedDirs.add(dirKey);
+
+      let names: string[];
+      try {
+        names = (await readdir(currentDir)).sort();
+      } catch (error) {
+        pushEntry(
+          (error as NodeJS.ErrnoException).code === "ENOENT"
+            ? `${prefix}:-`
+            : `${prefix}:err`,
+        );
+        return;
+      }
+      for (const name of names) {
+        if (count >= MAX_ENTRIES) {
+          truncated = true;
+          break;
+        }
+        count++;
+        const rel = `${prefix}/${name}`;
+        const full = path.join(currentDir, name);
+        try {
+          const st = await lstat(full, { bigint: true });
+          if (st.isSymbolicLink()) {
+            pushEntry(`${rel}:link:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`);
+          } else if (st.isDirectory()) {
+            if (depth >= MAX_DEPTH) {
+              truncated = true;
+              pushEntry(`${rel}:dir-depth-limit`);
+            } else {
+              pushEntry(`${rel}:dir`);
+              await walk(rel, full, depth + 1);
+            }
+          } else {
+            pushEntry(`${rel}:${st.size}:${st.mtimeNs}:${st.ctimeNs}:${st.ino}`);
+          }
+        } catch (error) {
+          pushEntry(
+            (error as NodeJS.ErrnoException).code === "ENOENT"
+              ? `${rel}:-`
+              : `${rel}:err`,
+          );
+        }
+      }
+    };
+    await walk(label, dir, 0);
+    if (truncated) {
+      pushEntry(`${label}:unbounded:${randomUUID()}`);
+    }
+    return `${label}:${hasher.digest("hex")}`;
+  };
+  const anchorPath = await host.ledgerAnchorPath?.(root, false);
+  let linkedVaultId: string | null = null;
+  try {
+    const rawProject = JSON.parse(
+      await readFile(path.join(root, "seal-project.json"), "utf8"),
+    ) as { vaultId?: unknown };
+    if (typeof rawProject?.vaultId === "string" && rawProject.vaultId.trim()) {
+      linkedVaultId = rawProject.vaultId.trim();
+    }
+  } catch {
+    /* Ignore unreadable project metadata; project statTag captures changes. */
+  }
+  let kbTags: Promise<string>[] = [];
+  if (linkedVaultId && /^[\p{L}\p{N}-]+$/u.test(linkedVaultId)) {
+    try {
+      const kbRoot = knowledgeBasesRoot();
+      const vaultDir = path.join(kbRoot, linkedVaultId);
+      kbTags = [
+        Promise.resolve(`kb-root:${kbRoot}`),
+        statTag("kb-meta", path.join(vaultDir, "vault.json")),
+        statTag("kb-subject", path.join(vaultDir, "subject.md")),
+        statTag("kb-log", path.join(vaultDir, "log.jsonl")),
+        dirTag("kb-records", path.join(vaultDir, "records")),
+        dirTag("kb-materials", path.join(vaultDir, "materials")),
+        dirTag("kb-files", path.join(vaultDir, "files")),
+      ];
+    } catch {
+      kbTags = [Promise.resolve("kb:err")];
+    }
+  }
+  const parts = await Promise.all([
+    statTag("project", path.join(root, "seal-project.json")),
+    statTag("ledger", path.join(root, "ledger.json")),
+    statTag("outline", path.join(root, "outline.json")),
+    statTag("typography", path.join(root, "typography.json")),
+    statTag("requirements", path.join(root, "requirements.json")),
+    statTag("binding", path.join(root, "ui-binding.json")),
+    statTag("export", path.join(root, "final", "export.json")),
+    anchorPath ? statTag("anchor", anchorPath) : Promise.resolve("anchor:-"),
+    dirTag("draft", path.join(root, "draft")),
+    dirTag("materials", path.join(root, "materials")),
+    dirTag("final", path.join(root, "final")),
+    dirTag("tender", path.join(root, "tender")),
+    ...kbTags,
+  ]);
+  return nativeSha256Hex(parts.join("|"));
+}
+
+export async function readProjectSnapshot(
+  host: HostPort,
+  root: string,
+  options?: { cache?: boolean },
+): Promise<ProjectSnapshot> {
+  if (options?.cache === false) {
+    return computeProjectSnapshot(host, root);
+  }
+  const resolved = path.resolve(root);
+  const physicalRoot = await physicalProjectPath(resolved);
+  rootAliasToPhysical.set(resolved, physicalRoot);
+  rootAliasToPhysical.set(physicalRoot, physicalRoot);
+  const stamp = await computeProjectStamp(host, physicalRoot);
+  const key = `${getHostCacheId(host)}|${physicalRoot}|${stamp}`;
+  const cached = snapshotCache.get(key);
+  if (cached) {
+    snapshotCache.delete(key);
+    snapshotCache.set(key, cached);
+    return cached.snapshot;
+  }
+  const existingFlight = snapshotInFlight.get(key);
+  if (existingFlight) {
+    return existingFlight.promise;
+  }
+  const epochBefore = snapshotCacheEpoch;
+  const promise = computeProjectSnapshot(host, root).then((snapshot) => {
+    if (snapshotCacheEpoch === epochBefore) {
+      if (snapshotCache.has(key)) snapshotCache.delete(key);
+      while (snapshotCache.size >= MAX_SNAPSHOT_CACHE) {
+        const oldest = snapshotCache.keys().next().value;
+        if (oldest === undefined) break;
+        snapshotCache.delete(oldest);
+      }
+      snapshotCache.set(key, { physicalRoot, snapshot });
+    }
+    return snapshot;
+  }).finally(() => {
+    const current = snapshotInFlight.get(key);
+    if (current?.promise === promise) {
+      snapshotInFlight.delete(key);
+    }
+  });
+  snapshotInFlight.set(key, { physicalRoot, promise });
+  return promise;
+}
+
+async function computeProjectSnapshot(host: HostPort, root: string) {
   const project = await readProject(host, root),
     rawLedger = await ledgerAt(root);
   const secret = (await host.authorizationKey?.(false)) ?? null,
@@ -1764,8 +2030,10 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     volumes.push({ name, file, draft, base, draftParts, baseParts });
   }
   const draftPartsByName = new Map<string, ReadonlyMap<string, Uint8Array>>();
+  const basePartsByName = new Map<string, ReadonlyMap<string, Uint8Array>>();
   for (const volumeItem of volumes) {
     if (volumeItem.draftParts) draftPartsByName.set(volumeItem.name, volumeItem.draftParts);
+    if (volumeItem.baseParts) basePartsByName.set(volumeItem.name, volumeItem.baseParts);
   }
   const requirements = await readRequirementsState(root);
   const outline = await readOutlineState(root);
@@ -1825,6 +2093,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     workflowMode: project.workflowMode,
     drafts: new Map(volumes.map((item) => [item.name, item.draft])),
     draftParts: draftPartsByName,
+    baseParts: basePartsByName,
     ledger,
     kbRecordHasFiles: loaded.kbRecordHasFiles,
     kbMaterialIds: new Set(loaded.kbMaterials.keys()),
@@ -1948,7 +2217,7 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
     summary.counts.C17 = outlineResults.length;
     summary.blockingCounts.C17 = outlineResults.length;
   }
-  const revision = sha256Hex(
+  const revision = nativeSha256Hex(
     JSON.stringify([
       project,
       ledger,
@@ -1963,8 +2232,8 @@ export async function readProjectSnapshot(host: HostPort, root: string) {
       loaded.kbPolicyErrors,
       volumes.map((item) => [
         item.name,
-        sha256Hex(item.draft),
-        sha256Hex(item.base),
+        nativeSha256Hex(item.draft),
+        nativeSha256Hex(item.base),
       ]),
     ]),
   );
@@ -2087,7 +2356,7 @@ async function lightweightDraftPending(input: {
   let baselineWarning: string | undefined;
   const baseValid =
     typeof ledger.bases?.[draftName] === "string" &&
-    ledger.bases[draftName] === sha256Hex(baseBytes);
+    ledger.bases[draftName] === nativeSha256Hex(baseBytes);
   if (!baseValid) {
     if (baseBytes.length === 0) {
       baselineWarning = "分册基准缺失或损坏";
@@ -2587,7 +2856,14 @@ export async function executeProjectCommand(
   const target = path.resolve(
     command.action === "init" ? command.root : command.project,
   );
-  return serializedProject(target, () =>
+  const isReadOnly =
+    command.action === "read" ||
+    command.action === "check" ||
+    (command.action === "requirements" && command.subAction === "list") ||
+    (command.action === "outline" && command.subAction === "get") ||
+    (command.action === "typography" && (command.subAction ?? "get") === "get");
+  const lock = isReadOnly ? serializedProjectRead : serializedProject;
+  return lock(target, () =>
     executeProjectCommandUnlocked(host, command),
   );
 }
@@ -3208,7 +3484,7 @@ export async function executeProjectCommandUnlocked(
       const relativeSource = path.relative(root, source);
       if (
         !ledger.tenders?.[relativeSource] ||
-        ledger.tenders[relativeSource] !== sha256Hex(sourceBytes)
+        ledger.tenders[relativeSource] !== nativeSha256Hex(sourceBytes)
       ) {
         throw new Error("招标副本与已封印摘要不一致或摘要缺失");
       }
@@ -3255,16 +3531,16 @@ export async function executeProjectCommandUnlocked(
       key,
       anchor.value,
     );
-    if (ledger.drafts[name] !== sha256Hex(old) && !ledger.integrityIncident) {
+    if (ledger.drafts[name] !== nativeSha256Hex(old) && !ledger.integrityIncident) {
       const untrusted = JSON.stringify({
         draft: name,
         expected: ledger.drafts[name] ?? null,
-        actual: sha256Hex(old),
+        actual: nativeSha256Hex(old),
       });
       ledger.integrityIncident = {
         reason: "草稿在 Seal 之外发生变化",
         untrusted,
-        untrustedHash: sha256Hex(untrusted),
+        untrustedHash: nativeSha256Hex(untrusted),
         recoveryNeeded: false,
       };
     }

@@ -741,7 +741,8 @@ test("M42 Slice 2 outline_upload_material (PNG + multi-page PDF via PDFium WASM)
   };
   assert.equal(confirmJson.confirmed, true);
   assert.ok(confirmJson.digest.length === 64);
-  assert.match(confirmJson.prompt, /seal_outline\(action="get"\)/);
+  assert.match(confirmJson.prompt, /我已确认「端到端大纲测试」的编制大纲/);
+  assert.doesNotMatch(confirmJson.prompt, /seal_outline/);
 
   // Verify ledger.json + external anchor contain valid outlineConfirmation
   const ledgerDisk = JSON.parse(

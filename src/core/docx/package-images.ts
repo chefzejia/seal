@@ -21,8 +21,8 @@ export async function validatePackageImages(entries: ReadonlyMap<string, Uint8Ar
     const mime = overrides.get(part) ?? defaults.get(extension);
     if (!mime?.startsWith('image/')) continue;
     try {
-      if (mime === 'image/png' || mime === 'image/jpeg') await validateImageBytes(bytes, mime);
-      else if (host.validateImage) await host.validateImage(bytes, mime);
+      if (host.validateImage) await host.validateImage(bytes, mime);
+      else if (mime === 'image/png' || mime === 'image/jpeg') await validateImageBytes(bytes, mime);
       else throw new Error(`宿主不支持解码 ${mime}`);
     } catch (error) {
       issues.push({ part, reason: error instanceof Error ? error.message : String(error) });

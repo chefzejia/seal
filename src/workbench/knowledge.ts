@@ -630,22 +630,19 @@ export function buildKbClassifyPrompt(input: {
   vaultRoot: string;
   skipped?: ReadonlyArray<{ source: string; reason: string }>;
 }): string {
-  const name = input.vaultName?.trim();
-  const vaultLabel = name
-    ? `企业知识库：${name}（ID: ${input.vaultId}）`
-    : `vaultId=${input.vaultId}`;
+  const name = input.vaultName?.trim() || "企业知识库";
   const skipped = (input.skipped ?? []).filter(
     (item) => item && typeof item.source === "string" && item.source.trim(),
   );
   const lines = [
-    `请先调用 \`skill\` 工具加载 \`seal-kb\` 操作手册，再按手册整理待分类候选：${vaultLabel}，批次：batchId=${input.batchId}（知识库根目录：${input.vaultRoot}）。请使用 seal_kb_search(vaultId, batchId) 与 seal_kb_get(vaultId, id, offset) 逐页读取候选；遇到扫描件 PDF 渲染 PNG 或散装图片时读取对应图片提取主体/证照/有效期/编号，调用 seal_kb_save 分类写入并在 files 中引用库内可挂载图片相对路径，处理完每条候选可调用 dismissCandidateIds 或 dismiss_candidates 批量标记已处理；严禁修改原件或设置任何核实字段，完成后输出人工核实清单。`,
+    `请帮我把刚上传到「${name}」的这批资料整理分类并入库，完成后列一份需要我核对的清单。`,
   ];
   if (skipped.length > 0) {
     const details = skipped
       .map((item) => `${item.source}（${item.reason}）`)
       .join("、");
     lines.push(
-      `注：以下 ${skipped.length} 个不支持文件已在入库时跳过：${details}，请在汇报整理结果时一并告知用户。`,
+      `另注：这 ${skipped.length} 个不支持的文件已跳过：${details}，整理完也请一并提醒我。`,
     );
   }
   return lines.join("\n");

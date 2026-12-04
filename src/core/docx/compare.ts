@@ -5,6 +5,7 @@ import { sha256Hex } from './zip.js';
 export type DifferenceKind = 'filled' | 'inserted' | 'modified' | 'deleted' | 'objectLost' | 'formatChanged';
 export interface Difference { id: string; kind: DifferenceKind; address: string; before: string; after: string; subtype?: 'bracketText'; }
 interface ProtectedObject { identity: string; start: number; end: number; }
+interface RunStyleSpan { style: string; len: number; }
 interface Unit {
   address: string;
   kind: 'p' | 'table' | 'row' | 'cell';
@@ -15,10 +16,73 @@ interface Unit {
   objects: ProtectedObject[];
   properties: string[];
   structuralProperties: string[];
+  nonVisibleRunProperties: string[];
+  runStyles: RunStyleSpan[];
+  sealPendingSpans: Array<[number, number]>;
 }
 type Pair = [number | undefined, number | undefined];
 const mediaNames = new Set(['w:drawing', 'w:pict', 'w:object']);
 const objectNames = new Set([...mediaNames, 'w:fldSimple', 'w:fldChar', 'w:instrText', 'w:bookmarkStart', 'w:bookmarkEnd']);
+const nonContentAncestorNames = new Set(['w:txbxContent', 'w:del', 'w:moveFrom', ...mediaNames]);
+
+function normalizeEmptyRPr(rPrXml: string): string {
+  if (!rPrXml) return '';
+  return /^<w:rPr(?:\s[^>]*)?\/>\s*$|^<w:rPr(?:\s[^>]*)?>\s*<\/w:rPr>$/.test(rPrXml) ? '' : rPrXml;
+}
+
+function stripSealYellowHighlight(rPrXml: string): string {
+  if (!rPrXml) return '';
+  const stripped = rPrXml.replace(
+    /<w:highlight\b[^>]*\bw:val\s*=\s*(?:"yellow"|'yellow')[^>]*(?:\/>|>\s*<\/w:highlight>)/g,
+    '',
+  );
+  return normalizeEmptyRPr(stripped);
+}
+
+function mergeRunStyles(spans: readonly RunStyleSpan[]): RunStyleSpan[] {
+  const merged: RunStyleSpan[] = [];
+  for (const span of spans) {
+    if (span.len <= 0) continue;
+    const prev = merged[merged.length - 1];
+    if (prev && prev.style === span.style) prev.len += span.len;
+    else merged.push({ style: span.style, len: span.len });
+  }
+  return merged;
+}
+
+function normalizeRunStylesForPending(
+  spans: readonly RunStyleSpan[],
+  pendingSpans: ReadonlyArray<readonly [number, number]>,
+): string[] {
+  const normalized = mergeRunStyles(spans);
+  if (pendingSpans.length === 0) {
+    return normalized.map(span => `${span.len}:${span.style}`);
+  }
+  const sliced: RunStyleSpan[] = [];
+  let pos = 0;
+  let pendingIdx = 0;
+  for (const span of normalized) {
+    let cur = pos;
+    const end = pos + span.len;
+    while (cur < end) {
+      while (pendingIdx < pendingSpans.length && pendingSpans[pendingIdx][1] <= cur) pendingIdx++;
+      if (pendingIdx >= pendingSpans.length || pendingSpans[pendingIdx][0] >= end) {
+        sliced.push({ style: span.style, len: end - cur });
+        cur = end;
+      } else if (cur < pendingSpans[pendingIdx][0]) {
+        const next = Math.min(end, pendingSpans[pendingIdx][0]);
+        sliced.push({ style: span.style, len: next - cur });
+        cur = next;
+      } else {
+        const next = Math.min(end, pendingSpans[pendingIdx][1]);
+        sliced.push({ style: stripSealYellowHighlight(span.style), len: next - cur });
+        cur = next;
+      }
+    }
+    pos = end;
+  }
+  return mergeRunStyles(sliced).map(span => `${span.len}:${span.style}`);
+}
 
 function attributes(xml: string, element: XmlElement): Map<string, string> {
   return new Map([...xml.slice(element.start, element.openEnd).matchAll(/([A-Za-z_][\w:.-]*)\s*=\s*(["'])([\s\S]*?)\2/g)]
@@ -26,19 +90,65 @@ function attributes(xml: string, element: XmlElement): Map<string, string> {
 }
 
 /** This reader uses XML structure only; it does not reuse the editing engine's text projection. */
-function content(xml: string, bookmarkNames: ReadonlyMap<string, string>, refs?: ReadonlyMap<string, string>): { text: string; objects: ProtectedObject[]; properties: string[]; structuralProperties: string[] } {
+function content(
+  xml: string,
+  bookmarkNames: ReadonlyMap<string, string>,
+  refs?: ReadonlyMap<string, string>,
+  initiallyActivePendingIds?: ReadonlySet<string>,
+): {
+  text: string;
+  objects: ProtectedObject[];
+  properties: string[];
+  structuralProperties: string[];
+  nonVisibleRunProperties: string[];
+  runStyles: RunStyleSpan[];
+  sealPendingSpans: Array<[number, number]>;
+} {
   const elements = xmlElements(xml), hiddenRuns = new Set<number>();
+  const rPrByRunIndex = new Map<number, string>();
   for (const element of elements) {
+    if (element.name === 'w:rPr' && element.parent !== null && elements[element.parent].name === 'w:r') {
+      rPrByRunIndex.set(element.parent, normalizeEmptyRPr(xml.slice(element.start, element.end)));
+      continue;
+    }
     if (element.name !== 'w:vanish' || ['0', 'false', 'off'].includes(attributes(xml, element).get('w:val') ?? '')) continue;
     const property = element.parent;
     if (property !== null && elements[property].name === 'w:rPr' && elements[property].parent !== null) hiddenRuns.add(elements[property].parent!);
   }
+  const activePending = new Set<string>(initiallyActivePendingIds);
+  const elementPending = elements.map(() => false);
+  const nonContentExcluded = elements.map(() => false);
   const excluded = elements.map(() => false), tokens: Array<{ start: number; end: number; text: string }> = [];
+  const rawRunStyles: RunStyleSpan[] = [];
+  const sealPendingSpans: Array<[number, number]> = [];
+  const visibleRunIndices = new Set<number>();
+  let textLength = 0;
   for (const [index, element] of elements.entries()) {
-    excluded[index] = (element.parent !== null && excluded[element.parent]) || hiddenRuns.has(index) ||
-      ['w:txbxContent', 'w:del', 'w:moveFrom', ...mediaNames].includes(element.name);
+    nonContentExcluded[index] = (element.parent !== null && nonContentExcluded[element.parent]) || nonContentAncestorNames.has(element.name);
+    if (!nonContentExcluded[index]) {
+      if (element.name === 'w:bookmarkStart') {
+        const id = attributes(xml, element).get('w:id') ?? '';
+        if (bookmarkNames.get(id)?.startsWith('_Seal_P_')) activePending.add(id);
+      } else if (element.name === 'w:bookmarkEnd') {
+        const id = attributes(xml, element).get('w:id') ?? '';
+        activePending.delete(id);
+      }
+    }
+    elementPending[index] = activePending.size > 0;
+    excluded[index] = (element.parent !== null && excluded[element.parent]) || hiddenRuns.has(index) || nonContentAncestorNames.has(element.name);
     if (excluded[index] || !['w:t', 'w:tab', 'w:br', 'w:cr'].includes(element.name) || element.parent === null || elements[element.parent].name !== 'w:r') continue;
-    tokens.push({ start: element.start, end: element.end, text: element.name === 'w:t' ? unescapeXml(xml.slice(element.openEnd, element.closeStart)) : element.name === 'w:tab' ? '\t' : '\n' });
+    const text = element.name === 'w:t' ? unescapeXml(xml.slice(element.openEnd, element.closeStart)) : element.name === 'w:tab' ? '\t' : '\n';
+    tokens.push({ start: element.start, end: element.end, text });
+    const runIndex = element.parent;
+    if (text.length > 0) visibleRunIndices.add(runIndex);
+    rawRunStyles.push({ style: rPrByRunIndex.get(runIndex) ?? '', len: text.length });
+    if (elementPending[index] && text.length > 0) {
+      const start = textLength, end = textLength + text.length;
+      const prevSpan = sealPendingSpans[sealPendingSpans.length - 1];
+      if (prevSpan && prevSpan[1] === start) prevSpan[1] = end;
+      else sealPendingSpans.push([start, end]);
+    }
+    textLength += text.length;
   }
   const instructions = new Map<number, string>();
   let instruction: { start: number; value: string } | undefined;
@@ -75,18 +185,47 @@ function content(xml: string, bookmarkNames: ReadonlyMap<string, string>, refs?:
     }
     objects.push({ identity, start: tokens.filter(token => token.end <= element.start).reduce((sum, token) => sum + token.text.length, 0), end: tokens.filter(token => token.start < element.end).reduce((sum, token) => sum + token.text.length, 0) });
   }
-  const properties = elements.filter(element => ['w:pPr', 'w:rPr', 'w:tcPr', 'w:trPr', 'w:tblPr', 'w:tblGrid', 'w:tblPrEx'].includes(element.name)).map(element => xml.slice(element.start, element.end));
   const structuralProperties = elements.filter(element => element.parent === 0 && ['w:pPr', 'w:tcPr', 'w:trPr', 'w:tblPr', 'w:tblGrid', 'w:tblPrEx'].includes(element.name)).map(element => xml.slice(element.start, element.end));
-  return { text: tokens.map(token => token.text).join(''), objects, properties, structuralProperties };
+  const nonVisibleRunProperties: string[] = [];
+  for (const [index, element] of elements.entries()) {
+    if (element.name !== 'w:rPr' || element.parent === null || elements[element.parent].name !== 'w:r') continue;
+    if (visibleRunIndices.has(element.parent) || nonContentExcluded[index]) continue;
+    const rawRPr = xml.slice(element.start, element.end);
+    const cleaned = normalizeEmptyRPr(elementPending[index] ? stripSealYellowHighlight(rawRPr) : rawRPr);
+    if (cleaned) nonVisibleRunProperties.push(cleaned);
+  }
+  const properties = [...structuralProperties, ...nonVisibleRunProperties];
+  return {
+    text: tokens.map(token => token.text).join(''),
+    objects,
+    properties,
+    structuralProperties,
+    nonVisibleRunProperties,
+    runStyles: mergeRunStyles(rawRunStyles),
+    sealPendingSpans,
+  };
 }
 
 function units(xml: string, refs?: ReadonlyMap<string, string>): Unit[] {
   const elements = xmlElements(xml), childIndices = elements.map(() => [] as number[]), bookmarks = new Map<string, string>();
+  const docPendingStart = new Map<string, number>();
+  const docPendingRanges: Array<{ id: string; start: number; end: number }> = [];
   for (const [index, element] of elements.entries()) {
     if (element.parent !== null) childIndices[element.parent].push(index);
     if (element.name === 'w:bookmarkStart') {
       const attrs = attributes(xml, element);
-      if (attrs.has('w:id') && attrs.has('w:name')) bookmarks.set(attrs.get('w:id')!, attrs.get('w:name')!);
+      if (attrs.has('w:id') && attrs.has('w:name')) {
+        const id = attrs.get('w:id')!, name = attrs.get('w:name')!;
+        bookmarks.set(id, name);
+        if (name.startsWith('_Seal_P_') && !docPendingStart.has(id)) docPendingStart.set(id, element.start);
+      }
+    } else if (element.name === 'w:bookmarkEnd') {
+      const id = attributes(xml, element).get('w:id');
+      const start = id ? docPendingStart.get(id) : undefined;
+      if (id && start !== undefined) {
+        docPendingRanges.push({ id, start, end: element.end });
+        docPendingStart.delete(id);
+      }
     }
   }
   const locations = bodyLocations(xml), firstReadable: Array<string | undefined> = elements.map(element => locations.get(element.start));
@@ -116,8 +255,24 @@ function units(xml: string, refs?: ReadonlyMap<string, string>): Unit[] {
       const addressedChildren = collectChildren(index, childAllowed);
       for (const child of addressedChildren) { ownXml += xml.slice(cursor, elements[child].start); cursor = elements[child].end; }
       ownXml += xml.slice(cursor, element.end);
-      const own = content(ownXml, bookmarks, refs);
-      return { address, kind, objectText: own.text, text: children.length ? [...(own.text ? [own.text] : []), ...children.map(child => child.text)].join('\n') : own.text, shape: `${kind}[${children.map(child => child.shape).join(',')}]`, children, objects: own.objects, properties: own.properties, structuralProperties: own.structuralProperties };
+      const initiallyActivePendingIds = docPendingRanges.length
+        ? new Set(docPendingRanges.filter(range => range.start < element.start && element.start < range.end).map(range => range.id))
+        : undefined;
+      const own = content(ownXml, bookmarks, refs, initiallyActivePendingIds);
+      return {
+        address,
+        kind,
+        objectText: own.text,
+        text: children.length ? [...(own.text ? [own.text] : []), ...children.map(child => child.text)].join('\n') : own.text,
+        shape: `${kind}[${children.map(child => child.shape).join(',')}]`,
+        children,
+        objects: own.objects,
+        properties: own.properties,
+        structuralProperties: own.structuralProperties,
+        nonVisibleRunProperties: own.nonVisibleRunProperties,
+        runStyles: own.runStyles,
+        sealPendingSpans: own.sealPendingSpans,
+      };
     });
   };
   return buildChildren(body, '', ['w:p', 'w:tbl']);
@@ -425,10 +580,22 @@ export function compareBodyXml(beforeXml: string, afterXml: string, relationship
           compare(a.children, b.children);
           if (a.objectText !== b.objectText) differences.push(difference(filled(a.objectText, b.objectText) ? 'filled' : 'modified', a.address, a.objectText, b.objectText, undefined, b.address));
         } else if (a.text !== b.text) differences.push(difference(filled(a.text, b.text) ? 'filled' : 'modified', a.address, a.text, b.text, undefined, b.address));
-        const beforeProps = a.text === b.text ? a.properties : a.structuralProperties;
-        const afterProps = a.text === b.text ? b.properties : b.structuralProperties;
-        if (JSON.stringify(beforeProps) !== JSON.stringify(afterProps)) {
-          differences.push(difference('formatChanged', a.address, a.text, b.text, [beforeProps, afterProps], b.address));
+        if (a.text === b.text) {
+          const beforeProps = [
+            ...a.structuralProperties,
+            ...a.nonVisibleRunProperties,
+            ...normalizeRunStylesForPending(a.runStyles, b.sealPendingSpans),
+          ];
+          const afterProps = [
+            ...b.structuralProperties,
+            ...b.nonVisibleRunProperties,
+            ...normalizeRunStylesForPending(b.runStyles, b.sealPendingSpans),
+          ];
+          if (JSON.stringify(beforeProps) !== JSON.stringify(afterProps)) {
+            differences.push(difference('formatChanged', a.address, a.text, b.text, [beforeProps, afterProps], b.address));
+          }
+        } else if (JSON.stringify(a.structuralProperties) !== JSON.stringify(b.structuralProperties)) {
+          differences.push(difference('formatChanged', a.address, a.text, b.text, [a.structuralProperties, b.structuralProperties], b.address));
         }
       }
     }

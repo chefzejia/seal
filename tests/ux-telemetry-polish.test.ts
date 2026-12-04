@@ -140,9 +140,10 @@ test("buildAiContinuationSummary and isSessionBusy gate AI continuation banner a
     { code: "C12", count: 5 },
     { code: "C17", count: 2 },
   ]);
-  assert.match(summary.prompt, /seal_requirements\(action="patch"\)/);
-  assert.match(summary.prompt, /seal_doc_edit/);
-  assert.match(summary.prompt, /seal_outline\(action="get"\)/);
+  assert.match(summary.prompt, /未处理的疑似空白 1 项/);
+  assert.match(summary.prompt, /要求覆盖缺口 5 项/);
+  assert.match(summary.prompt, /大纲一致性 2 项/);
+  assert.doesNotMatch(summary.prompt, /seal_requirements|seal_doc_edit|seal_outline|C02|C12|C17/);
 
   assert.equal(isSessionBusy(undefined), false);
   assert.equal(isSessionBusy({ status: "idle" }), false);
@@ -154,7 +155,7 @@ test("buildAiContinuationSummary and isSessionBusy gate AI continuation banner a
   assert.equal(isSessionBusy({ status: "streaming" }), true);
 });
 
-test("buildMandatoryKbMountPrompt renders clear outline-only prompt with policy metadata", () => {
+test("buildMandatoryKbMountPrompt renders clean natural-language outline mount prompt", () => {
   const item: MandatoryKbStatusItem = {
     id: "m-warranty",
     kind: "material",
@@ -170,13 +171,11 @@ test("buildMandatoryKbMountPrompt renders clear outline-only prompt with policy 
     boundNodeIds: [],
   };
   const prompt = buildMandatoryKbMountPrompt(item, { projectName: "XX 采购项目" });
-  assert.match(prompt, /XX 采购项目/);
   assert.match(prompt, /标准售后服务承诺模板/);
-  assert.match(prompt, /m-warranty/);
   assert.match(prompt, /原文照搬/);
   assert.match(prompt, /全部货物采购项目均须附带/);
-  assert.match(prompt, /seal_outline\(action="get"\)/);
-  assert.match(prompt, /不要在人确认前提取分册或生成草稿/);
+  assert.match(prompt, /先只调整大纲，暂不生成草稿/);
+  assert.doesNotMatch(prompt, /m-warranty|seal_outline/);
 });
 
 test("WorkbenchHost.outlineExcludeKb keeps strict default rejection and supports unbindFromOutline atomic unbind + exclude", async (t) => {

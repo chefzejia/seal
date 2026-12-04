@@ -6,7 +6,8 @@ import { validatePackageStructure } from "../docx/package-structure.js";
 import { validatePackageImages } from "../docx/package-images.js";
 import { auditSealPending } from "../docx/pending-audit.js";
 import { sealRanges } from "../docx/seal-ranges.js";
-import { bodyViewNodes } from "../docx/document-view.js";
+import { bodyViewNodes, isEmptyViewCell, viewBlankHints, type ViewHint } from "../docx/document-view.js";
+import { paragraphText } from "../docx/visible-text.js";
 import {
   currentHints,
   dismissalFingerprint,
@@ -14,7 +15,12 @@ import {
   sameHint,
   type CurrentHint,
 } from "./dismissals.js";
-import { editableText, visibleOffsetBefore } from "../docx/visible-surgery.js";
+import {
+  editableText,
+  visibleOffsetBefore,
+  visibleOffsetFromTokens,
+  visibleTextPositions,
+} from "../docx/visible-surgery.js";
 import { sha256Hex } from "../docx/zip.js";
 import { invalidDates } from "./dates.js";
 import { isCurrentAuthorization } from "./authorization.js";
@@ -269,8 +275,10 @@ export async function checkDraft(
     invalidAuthorizations.push({ item: "ledger", reason: incident.reason });
   }
   let bodyNodes: ReturnType<typeof bodyViewNodes> | undefined;
+  const activePendingIds = new Set<string>();
   for (const item of ledger.pending.filter((entry) => entry.draft === name)) {
     if (item.status === "removed") continue;
+    activePendingIds.add(item.id);
     const range = ranges.find(
       (candidate) => candidate.name === `_Seal_P_${item.id}`,
     );
@@ -422,9 +430,84 @@ export async function checkDraft(
         id: range.name.slice("_Seal_F_".length),
         reason: "事实引用缺少台账记录",
       });
+  const pendingCoverageByAddress = new Map<
+    string,
+    {
+      emptyCellExempt?: boolean;
+      viewHints?: ViewHint[];
+      spans: Array<{ start: number; end: number }>;
+    }
+  >();
+  if (activePendingIds.size > 0) {
+    const activePendingRanges = ranges.filter(
+      (range) =>
+        range.name.startsWith("_Seal_P_") &&
+        activePendingIds.has(range.name.slice("_Seal_P_".length)),
+    );
+    if (activePendingRanges.length > 0) {
+      bodyNodes ??= bodyViewNodes(xml);
+      const collectPendingCoverage = (nodes: ReturnType<typeof bodyViewNodes>): void => {
+        for (const node of nodes) {
+          if (node.continuation) {
+            collectPendingCoverage(node.children);
+            continue;
+          }
+          const overlapping = activePendingRanges.filter(
+            (range) => range.endXml > node.start && range.startXml < node.end,
+          );
+          if (overlapping.length > 0) {
+            if (node.kind === "cell") {
+              if (isEmptyViewCell(node)) {
+                pendingCoverageByAddress.set(node.address, {
+                  emptyCellExempt: true,
+                  spans: [],
+                });
+              }
+            } else if (node.kind === "paragraph") {
+              const tokens = visibleTextPositions(node.xml);
+              const viewHints = viewBlankHints(
+                node.address,
+                paragraphText(node.xml),
+                node.xml,
+              );
+              const spans = overlapping.map((range) => ({
+                start:
+                  range.startXml <= node.start
+                    ? 0
+                    : visibleOffsetFromTokens(tokens, range.startXml - node.start),
+                end:
+                  range.endXml >= node.end
+                    ? Number.POSITIVE_INFINITY
+                    : visibleOffsetFromTokens(tokens, range.endXml - node.start),
+              }));
+              pendingCoverageByAddress.set(node.address, { viewHints, spans });
+            }
+          }
+          collectPendingCoverage(node.children);
+        }
+      };
+      collectPendingCoverage(bodyNodes);
+    }
+  }
   const openHints: CurrentHint[] = [],
     agentHints: Array<CurrentHint & { reason: string }> = [];
   for (const hint of currentHints(xml, name)) {
+    const covered = pendingCoverageByAddress.get(hint.address);
+    if (covered) {
+      if (hint.kind === "emptyCell" && covered.emptyCellExempt) {
+        continue;
+      }
+      const viewHint = covered.viewHints?.[hint.hintIndex];
+      if (
+        viewHint &&
+        viewHint.start < viewHint.end &&
+        covered.spans.some(
+          (span) => span.start <= viewHint.start && viewHint.end <= span.end,
+        )
+      ) {
+        continue;
+      }
+    }
     const dismissal = ledger.dismissals?.find((record) =>
       sameHint(record, hint),
     );

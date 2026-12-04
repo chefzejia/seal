@@ -2,8 +2,11 @@ import fs from "node:fs";
 import path from "node:path";
 import { homedir, tmpdir } from "node:os";
 import { createHash, randomBytes } from 'node:crypto';
-import { execFileSync } from "node:child_process";
+import { execFile } from "node:child_process";
+import { promisify } from "node:util";
 import { pathToFileURL } from "node:url";
+
+const execFileAsync = promisify(execFile);
 import sharp from "sharp";
 import { decode as decodeBmp } from "bmp-ts";
 import type {
@@ -104,11 +107,11 @@ export class NodeHostPort implements HostPort {
     fs.mkdirSync(directory, { recursive: true });
     const profile = fs.mkdtempSync(path.join(tmpdir(), 'seal-render-'));
     try {
-      execFileSync(findSofficeBinary(), [`-env:UserInstallation=${pathToFileURL(profile).href}`, '--headless', '--convert-to', 'pdf', '--outdir', directory, input], { stdio: 'pipe', timeout: 60000 });
+      await execFileAsync(findSofficeBinary(), [`-env:UserInstallation=${pathToFileURL(profile).href}`, '--headless', '--convert-to', 'pdf', '--outdir', directory, input], { timeout: 60000 });
       const pdf = path.join(directory, `${path.basename(input, path.extname(input))}.pdf`);
       if (!fs.existsSync(pdf) || !fs.statSync(pdf).size) throw new Error('LibreOffice 未生成预览 PDF');
       if (isPopplerPdfEngine() || Boolean(process.env.SEAL_PDFTOPPM)) {
-        execFileSync(findPopplerBinary('pdftoppm', 'SEAL_PDFTOPPM'), ['-png', '-r', '110', pdf, path.join(directory, 'page')], { stdio: 'pipe', timeout: 60000 });
+        await execFileAsync(findPopplerBinary('pdftoppm', 'SEAL_PDFTOPPM'), ['-png', '-r', '110', pdf, path.join(directory, 'page')], { timeout: 60000 });
         const pages = fs.readdirSync(directory).filter(name => /^page-\d+\.png$/.test(name)).sort((a, b) => a.localeCompare(b, undefined, { numeric: true }));
         if (!pages.length) throw new Error('Poppler 未生成预览页');
         for (const page of pages) await sharp(fs.readFileSync(path.join(directory, page)), { failOn: 'warning' }).metadata();
@@ -132,18 +135,18 @@ export class NodeHostPort implements HostPort {
       fs.mkdirSync(outDir, { recursive: true });
       const fontconfigFile = process.env.FONTCONFIG_FILE ?? process.env.SEAL_FONTCONFIG_FILE;
       const env = fontconfigFile ? { ...process.env, FONTCONFIG_FILE: fontconfigFile } : process.env;
-      execFileSync(
+      await execFileAsync(
         findSofficeBinary(),
         [`-env:UserInstallation=${pathToFileURL(profile).href}`, '--headless', '--convert-to', 'pdf', '--outdir', outDir, input],
-        { stdio: 'pipe', timeout: 90000, env },
+        { timeout: 90000, env },
       );
       const pdf = path.join(outDir, 'doc.pdf');
       if (!fs.existsSync(pdf) || !fs.statSync(pdf).size) return [];
       if (isPopplerPdfEngine() || Boolean(process.env.SEAL_PDFTOTEXT)) {
-        const textStdout = execFileSync(
+        const { stdout: textStdout } = await execFileAsync(
           findPopplerBinary('pdftotext', 'SEAL_PDFTOTEXT'),
           [pdf, '-'],
-          { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'], timeout: 60000, maxBuffer: 64 * 1024 * 1024 },
+          { encoding: 'utf8', timeout: 60000, maxBuffer: 64 * 1024 * 1024 },
         );
         const pages = textStdout.replace(/\r\n?/g, '\n').split('\f');
         if (pages.length > 1 && pages[pages.length - 1] === '') pages.pop();
@@ -185,11 +188,10 @@ export class NodeHostPort implements HostPort {
     }
     let infoStdout = '';
     try {
-      infoStdout = execFileSync(findPopplerBinary('pdfinfo', 'SEAL_PDFINFO'), [input], {
+      infoStdout = (await execFileAsync(findPopplerBinary('pdfinfo', 'SEAL_PDFINFO'), [input], {
         encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'pipe'],
         timeout: 30000,
-      });
+      })).stdout;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(`无法解析 PDF 元数据（可能文件已损坏或非有效 PDF）：${detail}`);
@@ -204,16 +206,15 @@ export class NodeHostPort implements HostPort {
     }
     let textStdout = '';
     try {
-      textStdout = execFileSync(
+      textStdout = (await execFileAsync(
         findPopplerBinary('pdftotext', 'SEAL_PDFTOTEXT'),
         ['-f', '1', '-l', String(pageCount), input, '-'],
         {
           encoding: 'utf8',
-          stdio: ['ignore', 'pipe', 'pipe'],
           timeout: 60000,
           maxBuffer: 64 * 1024 * 1024,
         },
-      );
+      )).stdout;
     } catch (error) {
       const detail = error instanceof Error ? error.message : String(error);
       throw new Error(`PDF 文本层提取失败：${detail}`);
@@ -231,10 +232,10 @@ export class NodeHostPort implements HostPort {
     fs.mkdirSync(directory, { recursive: true });
     if (renderedPages > 0) {
       try {
-        execFileSync(
+        await execFileAsync(
           findPopplerBinary('pdftoppm', 'SEAL_PDFTOPPM'),
           ['-png', '-r', String(dpi), '-f', '1', '-l', String(renderedPages), input, path.join(directory, 'page')],
-          { stdio: ['ignore', 'pipe', 'pipe'], timeout: 120000, maxBuffer: 16 * 1024 * 1024 },
+          { timeout: 120000, maxBuffer: 16 * 1024 * 1024 },
         );
       } catch (error) {
         const detail = error instanceof Error ? error.message : String(error);
@@ -298,7 +299,7 @@ export class NodeHostPort implements HostPort {
     fs.mkdirSync(directory, { recursive: true });
     const profile = fs.mkdtempSync(path.join(tmpdir(), 'seal-doc-'));
     try {
-      execFileSync(findSofficeBinary(), [`-env:UserInstallation=${pathToFileURL(profile).href}`, '--headless', '--convert-to', 'docx', '--outdir', directory, input], { stdio: 'pipe', timeout: 60000 });
+      await execFileAsync(findSofficeBinary(), [`-env:UserInstallation=${pathToFileURL(profile).href}`, '--headless', '--convert-to', 'docx', '--outdir', directory, input], { timeout: 60000 });
       if (!fs.existsSync(output) || fs.statSync(output).size === 0) throw new Error('LibreOffice 未生成 DOCX');
       return output;
     } finally {
@@ -315,10 +316,10 @@ export class NodeHostPort implements HostPort {
     fs.mkdirSync(directory, { recursive: true });
     const profile = fs.mkdtempSync(path.join(tmpdir(), 'seal-sheet-'));
     try {
-      execFileSync(
+      await execFileAsync(
         findSofficeBinary(),
         [`-env:UserInstallation=${pathToFileURL(profile).href}`, '--headless', '--convert-to', 'xlsx', '--outdir', directory, input],
-        { stdio: 'pipe', timeout: 60000 },
+        { timeout: 60000 },
       );
       if (!fs.existsSync(output) || fs.statSync(output).size === 0) {
         throw new Error('LibreOffice 未生成 XLSX');
@@ -348,7 +349,7 @@ export class NodeHostPort implements HostPort {
     if (fs.existsSync(output)) throw new Error('Image preview output already exists');
     fs.mkdirSync(directory, { recursive: true });
     const soffice = findSofficeBinary(), environment = `-env:UserInstallation=${pathToFileURL(profile).href}`;
-    if (!fs.existsSync(path.join(profile, 'user/registrymodifications.xcu'))) execFileSync(soffice, [environment, '--headless', '--terminate_after_init'], { stdio: 'pipe', timeout: 60000 });
+    if (!fs.existsSync(path.join(profile, 'user/registrymodifications.xcu'))) await execFileAsync(soffice, [environment, '--headless', '--terminate_after_init'], { timeout: 60000 });
     fs.mkdirSync(path.join(basic, 'Standard'), { recursive: true });
     const xml = (text: string) => text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
     const declaration = (kind: string) => `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE ${kind} PUBLIC "-//OpenOffice.org//DTD OfficeDocument 1.0//EN" "${kind === 'script:module' ? 'module' : kind === 'library:library' ? 'library' : 'libraries'}.dtd">\n`;
@@ -411,7 +412,7 @@ Failed:
 StarDesktop.terminate()
 End Sub`;
     fs.writeFileSync(path.join(basic, 'Standard/SealGraphics.xba'), declaration('script:module') + `<script:module xmlns:script="http://openoffice.org/2000/script" script:name="SealGraphics" script:language="StarBasic">${xml(macro)}</script:module>`);
-    execFileSync(soffice, [environment, '--headless', '--nodefault', '--norestore', 'macro:///Standard.SealGraphics.ConvertImage()'], { stdio: 'pipe', timeout: 60000 });
+    await execFileAsync(soffice, [environment, '--headless', '--nodefault', '--norestore', 'macro:///Standard.SealGraphics.ConvertImage()'], { timeout: 60000 });
     if (!fs.existsSync(output) || fs.statSync(output).size === 0) throw new Error('LibreOffice did not produce an image preview');
     const match = /^\s*(\d+),(\d+)\s*$/.exec(fs.readFileSync(dimensions, 'utf8'));
     if (match === null) throw new Error('LibreOffice did not return the original image dimensions');
@@ -423,6 +424,11 @@ End Sub`;
   async validateImage(bytes: Uint8Array, mime: string): Promise<void> {
     const cacheKey = `${mime}:${bytes.length}:${createHash("sha256").update(bytes).digest("hex")}`;
     if (validatedImageCache.has(cacheKey)) {
+      return;
+    }
+    if (mime === 'image/png' || mime === 'image/jpeg') {
+      await validateImageBytes(bytes, mime);
+      rememberValidatedImage(cacheKey);
       return;
     }
     if (mime === 'image/bmp' || mime === 'image/x-ms-bmp') {

@@ -16,6 +16,7 @@ import { readProject } from '../core/bid/project.js';
 import { assertOutputIsolation } from './output-isolation.js';
 import { prepareKbIngestInputs } from './kb-ingest-prep.js';
 import { assertKnowledgeBaseTree, knowledgeBasesRoot, serializedKnowledgeBase } from './knowledge-base-service.js';
+import { invalidateProjectSnapshotCache } from './project-service.js';
 
 export type KbCommand =
   | { command: 'init'; name: string; vaultId?: string }
@@ -115,6 +116,7 @@ export async function executeKbCommand(host: HostPort, input: KbCommand): Promis
         name: input.name,
         ...(input.vaultId ? { vaultId: input.vaultId } : {}),
       });
+      invalidateProjectSnapshotCache();
       return bounded(result);
     }
     const metadata = input.project === undefined ? undefined : await readProject(host, path.resolve(input.project));
@@ -190,6 +192,7 @@ export async function executeKbCommand(host: HostPort, input: KbCommand): Promis
         delete data.filePath;
       }
       const result = await kb.save(vaultId, data);
+      invalidateProjectSnapshotCache();
       return data.action === 'delete' || data.action === 'dismiss_candidates' ? bounded(result) : display(result);
     }
     if (input.command === 'ingest') {
@@ -213,6 +216,7 @@ export async function executeKbCommand(host: HostPort, input: KbCommand): Promis
           path.join(stagingRoot, 'ingest'),
           prepared.skipped,
         );
+        invalidateProjectSnapshotCache();
         const byId = new Map(report.candidates.map(candidate => [candidate.id, candidate]));
         const page = candidatePage(report.batchId, report.candidates.map(candidate => candidate.id), limit);
         return {

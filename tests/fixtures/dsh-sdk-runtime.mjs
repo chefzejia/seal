@@ -1144,6 +1144,20 @@ try {
     assert.equal(typoCleared.cleared, true);
     const typoAfterClear = await success('seal_typography', { project: m37Project, action: 'get' });
     assert.equal(typoAfterClear.kind, 'missing');
+
+    // 9. Native systemPrompt section + runtime context injection across non-Seal, Bid (Stage 1/2), and KB vaults
+    const emptyAssemble = await ctx.systemPrompt.assemble({});
+    assert.equal(emptyAssemble.sections.some(s => s.name === 'seal:workspace' && s.text.trim().length > 0), false);
+    assert.equal(emptyAssemble.contexts.some(c => c.name === 'seal:project-state' && c.text.trim().length > 0), false);
+
+    handle = await ctx.agents.create({ sessionId: `seal-prompt-bid-${randomUUID()}`, meta: { cwd: m37Project } });
+    const bidStage1Assembly = await ctx.systemPrompt.assemble({ session: handle.agent.session, scope: handle.agent });
+    const bidSection = bidStage1Assembly.sections.find(s => s.name === 'seal:workspace');
+    const bidContext = bidStage1Assembly.contexts.find(c => c.name === 'seal:project-state');
+    assert.ok(bidSection && bidSection.text.includes('seal-bid'), 'Seal bid system prompt section must inject');
+    assert.ok(bidContext && bidContext.text.includes('阶段一'), 'Unconfirmed bid project must emit Stage 1 runtime context');
+    await handle.dispose();
+    handle = undefined;
   });
   await test('plugin disposal removes its real tool and skill registrations', async () => {
     await plugin.dispose();

@@ -498,50 +498,14 @@ export function buildAiContinuationSummary(
   }
   if (items.length === 0) return null;
 
-  const present = new Set(items.map((item) => item.code));
   const summaryParts = items.map(
     (item) =>
-      `${labels?.[item.code] ?? DEFAULT_AI_FIXABLE_LABELS[item.code]}（${item.code}）${item.count} 项`,
-  );
-  const steps: string[] = [
-    "1. 先调用 `seal_check` 查看上述阻断项的详细位置与原因；",
-  ];
-  if (present.has("C12")) {
-    steps.push(
-      "- 对于要求覆盖缺口（C12）：若草稿已有对应内容，直接调用 `seal_requirements(action=\"patch\")` 回写响应位置；若确属尚未响应，先补写对应内容并挂载所需证据后再回写位置。",
-    );
-  }
-  if (present.has("C02")) {
-    steps.push(
-      "- 对于未处理的疑似空白（C02）：用 `seal_doc_edit` 补充填写或用 `dismiss_hint` / `dismiss_hints` 显式处理。",
-    );
-  }
-  if (present.has("C17")) {
-    steps.push(
-      "- 对于大纲一致性缺口（C17）：对照 `seal_outline(action=\"get\")` 补齐缺失章节或绑定材料/渲染页。",
-    );
-  }
-  if (
-    present.has("C11") ||
-    present.has("C13") ||
-    present.has("C14") ||
-    present.has("C16")
-  ) {
-    steps.push(
-      "- 对于日期（C11）、金额（C13）、要求原文引文（C14）或图片版面（C16）问题：对照原文与检查提示逐项修正。",
-    );
-  }
-  steps.push(
-    "2. 修复完成后再次调用 `seal_check`，确认全部 AI 可处理项（C02/C11/C12/C13/C14/C16/C17）均已清零；不要擅自消除需要人拍板的待定项或原文改动项。",
+      `${labels?.[item.code] ?? DEFAULT_AI_FIXABLE_LABELS[item.code]} ${item.count} 项`,
   );
 
   return {
     total,
     items,
-    prompt: [
-      `当前草稿仍存在 ${total} 项应由 AI 处理的阻断问题：${summaryParts.join("、")}。`,
-      "请立即继续补完以下内容，不要仅作文字说明：",
-      ...steps,
-    ].join("\n"),
+    prompt: `草稿里还有 ${total} 项需要补充处理（${summaryParts.join("、")}），请帮我继续补完后再自检汇报。`,
   };
 }

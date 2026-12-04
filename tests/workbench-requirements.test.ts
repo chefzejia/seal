@@ -331,13 +331,14 @@ test("pure requirements view model and startup prompt builder cover all states",
     name: "电梯采购",
     deadline: "2028-06-01",
     vaultId: "vault-main",
+    vaultName: "示例企业库",
     tenders: [{ copy: "tender/1.docx" }],
   });
-  assert.match(withVault, /skill/);
-  assert.match(withVault, /seal-bid/);
-  assert.match(withVault, /tender\/1\.docx/);
+  assert.match(withVault, /分析这份招标文件/);
+  assert.match(withVault, /投标大纲/);
   assert.match(withVault, /2028-06-01/);
-  assert.match(withVault, /vault-main/);
+  assert.match(withVault, /示例企业库/);
+  assert.doesNotMatch(withVault, /seal_requirements|outline_first|seal_kb_search/);
 
   const withoutVault = buildBidStartupPrompt({
     name: "无库项目",
@@ -345,6 +346,6 @@ test("pure requirements view model and startup prompt builder cover all states",
     vaultId: null,
     tenders: [{ copy: "tender/1.docx" }],
   });
-  assert.match(withoutVault, /无库模式/);
-  assert.match(withoutVault, /seal-bid/);
+  assert.match(withoutVault, /未关联企业知识库/);
+  assert.doesNotMatch(withoutVault, /skill|seal-bid/);
 });
