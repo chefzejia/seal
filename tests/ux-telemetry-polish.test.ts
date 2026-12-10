@@ -7,13 +7,14 @@ import { emptyResults } from "../src/core/bid/report.js";
 import { writeZip } from "../src/core/docx/zip.js";
 import { KnowledgeBase } from "../src/core/kb/index.js";
 import { SEAL_BID_SKILL } from "../src/shells/dsh/seal-bid-skill.js";
+import { buildProjectToolDefinitions } from "../src/shells/dsh/project-tool-defs.js";
 import { zh, en } from "../src/shells/dsh/client-locale.js";
 import { createProjectViews } from "../src/shells/dsh/client/projects.js";
 import type { ClientRuntime, Overview } from "../src/shells/dsh/client/types.js";
 import { WorkbenchHost } from "../src/shells/dsh/workbench-host.js";
 import { NodeHostPort } from "../src/shells/node-host.js";
 import { knowledgeBasesRoot } from "../src/shells/knowledge-base-service.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import {
   buildMandatoryKbMountPrompt,
   type MandatoryKbStatusItem,
@@ -394,13 +395,17 @@ test("WorkbenchHost.outlineExcludeKb keeps strict default rejection and supports
 });
 
 test("seal_typography spec schema is self-describing and seal-bid warns against early text-only stop", async () => {
-  const toolsSource = await fs.readFile(
-    path.resolve("src/shells/dsh/project-tools.ts"),
-    "utf8",
+  const toolDefs = buildProjectToolDefinitions(
+    {
+      tools: { register: () => () => {} },
+      effect: (fn) => fn(),
+      workingDirectory: { ensure: async () => process.cwd() },
+    },
+    new NodeHostPort(),
   );
-  const start = toolsSource.indexOf('name: "seal_typography"');
-  assert.ok(start >= 0, "seal_typography registration must exist");
-  const block = toolsSource.slice(start, start + 2400);
+  const typoTool = toolDefs.find((d) => d.name === "seal_typography");
+  assert.ok(typoTool, "seal_typography registration must exist");
+  const specDescription = (typoTool.parameters.spec as { description: string }).description;
   for (const field of [
     "eastAsiaFont",
     "asciiFont",
@@ -414,7 +419,10 @@ test("seal_typography spec schema is self-describing and seal-bid warns against 
     "borderSizeEighthPt",
     "defaultAlignment",
   ]) {
-    assert.ok(block.includes(field), `seal_typography spec description must document ${field}`);
+    assert.ok(
+      specDescription.includes(field),
+      `seal_typography spec description must document ${field}`,
+    );
   }
 
   assert.match(SEAL_BID_SKILL.content, /严禁口头预告后提前停手/);

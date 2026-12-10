@@ -20,7 +20,7 @@ import {
 import { NodeHostPort } from "../src/shells/node-host.js";
 import { executeProjectCommand } from "../src/shells/project-service.js";
 import { knowledgeBasesRoot } from "../src/shells/knowledge-base-service.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 
 const enc = (value: string) => new TextEncoder().encode(value);
 const dec = new TextDecoder("utf-8", { fatal: true });

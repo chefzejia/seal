@@ -1,6 +1,6 @@
 import { pathToFileURL } from 'node:url';
 import { NodeHostPort } from '../node-host.js';
-import { runProject } from './project-v2.js';
+import { runProject } from './project.js';
 import { kbHelpText, runKnowledgeBase } from './kb.js';
 
 const HELP_FLAGS = new Set(['--help', '-h', 'help']);

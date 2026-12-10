@@ -10,7 +10,7 @@ import {
   WorkbenchHost,
   registerWorkbenchRoutes,
 } from "../src/shells/dsh/workbench-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { KnowledgeBase } from "../src/core/kb/index.js";
 import { compareDocuments } from "../src/core/docx/package-compare.js";
 import { acceptChange } from "../src/core/bid/human-review.js";

@@ -17,7 +17,7 @@ import {
 import { readZip, writeZip } from '../src/core/docx/zip.js';
 import { sealRanges } from '../src/core/docx/seal-ranges.js';
 import { runKnowledgeBase } from '../src/shells/cli/kb.js';
-import { runProject } from '../src/shells/cli/project-v2.js';
+import { runProject } from '../src/shells/cli/project.js';
 import { WorkbenchHost } from '../src/shells/dsh/workbench-host.js';
 import { workflowTemplate } from './fixtures/workflow-template.js';
 

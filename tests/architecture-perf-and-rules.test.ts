@@ -177,6 +177,66 @@ test("Batch 1: DSH context-provider covers Bid Stage 1, Stage 2, Direct, KB vaul
   assert.match(directCtx, /直接生成模式（direct）/);
 });
 
+test("DSH context-provider candidate scanner inspects frontmatter headers only, handles CRLF, and invalidates cache on mtime/size change", async (t) => {
+  await fs.mkdir(".tmp", { recursive: true });
+  const sandbox = await fs.mkdtemp(
+    path.resolve(".tmp", `ctx-candidate-header-${randomUUID()}-`),
+  );
+  const sealHome = path.join(sandbox, "seal-home");
+  const prevSealHome = process.env.SEAL_HOME;
+  process.env.SEAL_HOME = sealHome;
+  t.after(async () => {
+    if (prevSealHome === undefined) delete process.env.SEAL_HOME;
+    else process.env.SEAL_HOME = prevSealHome;
+    await fs.rm(sandbox, { recursive: true, force: true });
+  });
+
+  const kbDir = path.join(sealHome, "vaults", "vault-header");
+  const batchDir = path.join(kbDir, "inbox", "batch-hdr");
+  await fs.mkdir(batchDir, { recursive: true });
+  await fs.writeFile(
+    path.join(kbDir, "vault.json"),
+    JSON.stringify({ vaultId: "vault-header", name: "头文件扫描测试库" }),
+  );
+
+  // 1) CRLF frontmatter with processed: true -> counted processed
+  await fs.writeFile(
+    path.join(batchDir, "candidate-1.md"),
+    "---\r\ntitle: CRLF已处理\r\nprocessed: true\r\n---\r\n正文",
+  );
+  // 2) >4 KiB body containing "\nprocessed: true" while frontmatter lacks it -> still pending
+  await fs.writeFile(
+    path.join(batchDir, "candidate-2.md"),
+    `---\ntitle: 正文伪标记\nprocessed: false\n---\n${"正文填充行。\n".repeat(400)}\nprocessed: true\n`,
+  );
+  // 3) Same-length transition candidate ("processed: fals" vs "processed: true" doesn't match length, use comment padding!)
+  const cand3Path = path.join(batchDir, "candidate-3.md");
+  const pendingEqualLen = "---\ntitle: 变长\nprocessed: false\n---\nbody1";
+  const processedEqualLen = "---\ntitle: 变长\nprocessed: true \n---\nbody1";
+  assert.equal(pendingEqualLen.length, processedEqualLen.length);
+  await fs.writeFile(cand3Path, pendingEqualLen);
+
+  // 4) Large >2048B frontmatter with processed: true near end -> fallback full read finds it processed
+  await fs.writeFile(
+    path.join(batchDir, "candidate-4.md"),
+    `---\ntitle: 长头部\nextra: "${"a".repeat(2300)}"\nprocessed: true\n---\n内容`,
+  );
+
+  const initialCtx = buildSealRuntimeContext(kbDir);
+  assert.match(initialCtx, /batch-hdr（待处理 2\/4）/);
+  // Repeated read hits cache cleanly
+  assert.equal(buildSealRuntimeContext(kbDir), initialCtx);
+
+  // Mutate candidate-3 with identical byte length and explicit bumped mtime
+  const oldStat = await fs.stat(cand3Path);
+  await fs.writeFile(cand3Path, processedEqualLen);
+  const nextSec = oldStat.mtimeMs / 1000 + 2;
+  await fs.utimes(cand3Path, nextSec, nextSec);
+
+  const updatedCtx = buildSealRuntimeContext(kbDir);
+  assert.match(updatedCtx, /batch-hdr（待处理 1\/4）/);
+});
+
 test("Batch 2: createPathRwMutex overlaps readers & serializes writers; writeZip stores pre-compressed images without DEFLATE", async () => {
   const rw = createPathRwMutex(async (k) => k);
   let activeReaders = 0;

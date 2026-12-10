@@ -35,7 +35,7 @@ import { editableText, visibleRunProperties } from '../src/core/docx/visible-sur
 import { resolveAddress } from '../src/core/docx/addresses.js';
 import { xmlElements } from '../src/core/docx/xml.js';
 import { parseMarkdownBlocks, type MarkdownInline } from '../src/workbench/markdown-view.js';
-import { runProject } from '../src/shells/cli/project-v2.js';
+import { runProject } from '../src/shells/cli/project.js';
 import { findSofficeBinary, NodeHostPort } from '../src/shells/node-host.js';
 
 const enc = (s: string) => new TextEncoder().encode(s);

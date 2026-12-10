@@ -5,7 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { NodeHostPort } from '../src/shells/node-host.js';
 import { runKnowledgeBase } from '../src/shells/cli/kb.js';
-import { runProject } from '../src/shells/cli/project-v2.js';
+import { runProject } from '../src/shells/cli/project.js';
 import { workflowTemplate } from './fixtures/workflow-template.js';
 
 test('kb CLI entrypoints isolate SEAL_HOME and expose search/get/save without a verification command', async t => {

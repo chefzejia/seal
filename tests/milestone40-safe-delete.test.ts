@@ -10,8 +10,9 @@ import {
   WorkbenchHost,
   registerWorkbenchRoutes,
 } from "../src/shells/dsh/workbench-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { runKnowledgeBase } from "../src/shells/cli/kb.js";
+import { buildProjectToolDefinitions } from "../src/shells/dsh/project-tool-defs.js";
 import { zh, en } from "../src/shells/dsh/client-locale.js";
 import {
   createInlineDeleteController,
@@ -549,29 +550,29 @@ test("permission boundary: Agent tools and CLI never expose delete_batch, delete
   const { sandbox, home } = await createSandbox(t, "m40-perms-");
   const host = new NodeHostPort();
 
-  const toolsSource = await fs.readFile(
-    path.resolve("src/shells/dsh/project-tools.ts"),
-    "utf8",
+  const toolDefs = buildProjectToolDefinitions(
+    {
+      tools: { register: () => () => {} },
+      effect: (fn) => fn(),
+      workingDirectory: { ensure: async () => sandbox },
+    },
+    host,
   );
-  const toolNames = [...toolsSource.matchAll(/name:\s*"(seal_[^"]+)"/g)].map(
-    (m) => m[1],
-  );
+  const toolNames = toolDefs.map((d) => d.name);
   assert.ok(toolNames.length >= 8);
   assert.ok(!toolNames.some((name) => name.includes("delete")));
-  assert.doesNotMatch(toolsSource, /delete_batch|delete_vault|delete_entry|delete_project/);
-
-  const cliProjectSource = await fs.readFile(
-    path.resolve("src/shells/cli/project-v2.ts"),
-    "utf8",
+  const kbSaveTool = toolDefs.find((d) => d.name === "seal_kb_save");
+  assert.ok(kbSaveTool, "seal_kb_save tool definition must exist");
+  const kbSaveActions = (kbSaveTool.parameters.action as { enum: string[] }).enum;
+  for (const forbidden of ["delete_batch", "delete_vault", "delete_entry", "delete_project"]) {
+    assert.ok(!kbSaveActions.includes(forbidden), `seal_kb_save must not expose ${forbidden}`);
+  }
+  assert.doesNotMatch(
+    JSON.stringify(toolDefs),
+    /delete_batch|delete_vault|delete_entry|delete_project/,
   );
-  const cliKbSource = await fs.readFile(
-    path.resolve("src/shells/cli/kb.ts"),
-    "utf8",
-  );
-  assert.doesNotMatch(cliProjectSource, /delete_project|delete-project/);
-  assert.doesNotMatch(cliKbSource, /delete_batch|delete-batch|delete_vault|delete-vault|delete_entry/);
 
-  // CLI rejects delete_project / delete_vault / delete_batch at runtime
+  // CLI rejects delete_project / delete_vault / delete_batch / delete_entry at runtime
   const tenderPath = path.join(sandbox, "t.docx");
   await fs.writeFile(tenderPath, await packageDocument(paragraph("测试")));
   const projRoot = path.join(home, "projects", "proj-cli");
@@ -601,26 +602,30 @@ test("permission boundary: Agent tools and CLI never expose delete_batch, delete
     runProject(host, ["delete_project", "--project", projRoot, "--draft", "商务"]),
     /支持的 project 命令/,
   );
+  await assert.rejects(
+    runProject(host, ["delete-project", "--project", projRoot]),
+    /支持的 project 命令/,
+  );
   const kb = new KnowledgeBase(host, path.join(home, "vaults"));
   const v = await kb.createVault({ vaultId: "v-cli", name: "CLI边界库" });
-  await assert.rejects(
-    runKnowledgeBase(host, ["delete_vault", "--vault", v.vaultId]),
-    /支持的知识库命令/,
-  );
-  await assert.rejects(
-    runKnowledgeBase(host, ["delete_batch", "--vault", v.vaultId]),
-    /支持的知识库命令/,
-  );
-  await assert.rejects(
-    runKnowledgeBase(host, [
-      "save",
-      "--vault",
-      v.vaultId,
-      "--data",
-      JSON.stringify({ action: "delete_batch", kind: "material", id: "batch-1" }),
-    ]),
-    /action 无效/,
-  );
+  for (const cmd of ["delete_vault", "delete-vault", "delete_batch", "delete-batch", "delete_entry", "delete-entry"]) {
+    await assert.rejects(
+      runKnowledgeBase(host, [cmd, "--vault", v.vaultId]),
+      /支持的知识库命令/,
+    );
+  }
+  for (const action of ["delete_batch", "delete_vault", "delete_entry"]) {
+    await assert.rejects(
+      runKnowledgeBase(host, [
+        "save",
+        "--vault",
+        v.vaultId,
+        "--data",
+        JSON.stringify({ action, kind: "material", id: "batch-1" }),
+      ]),
+      /action 无效/,
+    );
+  }
 });
 
 test("workbench helpers, locale parity, and client safety invariants for safe delete UI", async () => {

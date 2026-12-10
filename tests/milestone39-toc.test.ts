@@ -27,8 +27,9 @@ import { readDocument } from '../src/core/docx/read-document.js';
 import { validatePackageStructure } from '../src/core/docx/package-structure.js';
 import { xmlElements } from '../src/core/docx/xml.js';
 import { findSofficeBinary, NodeHostPort } from '../src/shells/node-host.js';
-import { runProject } from '../src/shells/cli/project-v2.js';
+import { runProject } from '../src/shells/cli/project.js';
 import { SEAL_BID_SKILL } from '../src/shells/dsh/seal-bid-skill.js';
+import { buildProjectToolDefinitions } from '../src/shells/dsh/project-tool-defs.js';
 
 const enc = (text: string) => new TextEncoder().encode(text);
 const dec = (bytes: Uint8Array) => new TextDecoder('utf-8', { fatal: true }).decode(bytes);
@@ -683,8 +684,18 @@ test('M39 cli & dsh: runProject edit with insert_toc, tool description, and seal
   }
 
   // Tool schema description & SEAL_BID_SKILL check
-  const toolsSource = await fs.readFile(path.join(process.cwd(), 'src/shells/dsh/project-tools.ts'), 'utf8');
-  assert.ok(toolsSource.includes('insert_toc(at, position: before|after, maxLevel?: 1..6)'));
+  const defs = buildProjectToolDefinitions(
+    {
+      tools: { register: () => () => {} },
+      effect: (fn) => fn(),
+      workingDirectory: { ensure: async () => process.cwd() },
+    },
+    new NodeHostPort(),
+  );
+  const editTool = defs.find((d) => d.name === 'seal_doc_edit');
+  assert.ok(editTool, 'seal_doc_edit tool definition must exist');
+  const opsDesc = (editTool.parameters.ops as { description: string }).description;
+  assert.ok(opsDesc.includes('insert_toc(at, position: before|after, maxLevel?: 1..6)'));
   assert.match(SEAL_BID_SKILL.content, /insert_toc/);
   assert.match(SEAL_BID_SKILL.content, /目录.*占位/);
 });

@@ -23,7 +23,7 @@ import {
 } from '../src/core/kb/index.js';
 import { confirmOutline, type OutlineDocument } from '../src/core/bid/outline.js';
 import { sealLedger } from '../src/core/bid/ledger-integrity.js';
-import { readProjectSnapshot, runProject } from '../src/shells/cli/project-v2.js';
+import { readProjectSnapshot, runProject } from '../src/shells/cli/project.js';
 import { WorkbenchHost } from '../src/shells/dsh/workbench-host.js';
 import { knowledgeBasesRoot } from '../src/shells/knowledge-base-service.js';
 import { NodeHostPort } from '../src/shells/node-host.js';

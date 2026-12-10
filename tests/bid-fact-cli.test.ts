@@ -5,7 +5,7 @@ import path from 'node:path';
 import { randomUUID } from 'node:crypto';
 import { NodeHostPort } from '../src/shells/node-host.js';
 import { KnowledgeBase } from '../src/core/kb/index.js';
-import { runProject } from '../src/shells/cli/project-v2.js';
+import { runProject } from '../src/shells/cli/project.js';
 import { validatePackageStructure } from '../src/core/docx/package-structure.js';
 import { xmlElements } from '../src/core/docx/xml.js';
 import { sealRanges } from '../src/core/docx/seal-ranges.js';

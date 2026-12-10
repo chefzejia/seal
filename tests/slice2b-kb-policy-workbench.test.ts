@@ -8,7 +8,7 @@ import {
   WorkbenchHost,
   registerWorkbenchRoutes,
 } from "../src/shells/dsh/workbench-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { KnowledgeBase } from "../src/core/kb/index.js";
 import { knowledgeBasesRoot } from "../src/shells/knowledge-base-service.js";
 import { writeZip } from "../src/core/docx/zip.js";

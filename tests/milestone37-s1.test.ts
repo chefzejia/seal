@@ -19,7 +19,7 @@ import { KnowledgeBase } from '../src/core/kb/index.js';
 import { serializeEntry } from '../src/core/kb/markdown.js';
 import type { HostPort } from '../src/core/host.js';
 import { NodeHostPort } from '../src/shells/node-host.js';
-import { runProject } from '../src/shells/cli/project-v2.js';
+import { runProject } from '../src/shells/cli/project.js';
 import { runKnowledgeBase } from '../src/shells/cli/kb.js';
 import { SEAL_BID_SKILL } from '../src/shells/dsh/seal-bid-skill.js';
 import { SEAL_KB_SKILL } from '../src/shells/dsh/seal-kb-skill.js';

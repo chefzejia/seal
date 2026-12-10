@@ -23,7 +23,7 @@ import {
 import { sealLedger } from '../src/core/bid/ledger-integrity.js';
 import { NodeHostPort } from '../src/shells/node-host.js';
 import { runKnowledgeBase } from '../src/shells/cli/kb.js';
-import { readProjectSnapshot, runProject } from '../src/shells/cli/project-v2.js';
+import { readProjectSnapshot, runProject } from '../src/shells/cli/project.js';
 import { knowledgeBasesRoot } from '../src/shells/knowledge-base-service.js';
 
 const encode = (value: string) => new TextEncoder().encode(value);

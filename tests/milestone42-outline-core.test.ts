@@ -33,8 +33,9 @@ import { resolveLedger, sealLedger } from "../src/core/bid/ledger-integrity.js";
 import { completeProjectCheck, emptyResults } from "../src/core/bid/report.js";
 import { KnowledgeBase } from "../src/core/kb/index.js";
 import { NodeHostPort } from "../src/shells/node-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { cliHelpText } from "../src/shells/cli/index.js";
+import { buildProjectToolDefinitions } from "../src/shells/dsh/project-tool-defs.js";
 import {
   buildOutlineExecutionPrompt,
   buildOutlineRevisionPrompt,
@@ -1159,11 +1160,27 @@ test("M42 authorization isolation: CLI outline and seal_outline tool cannot conf
     /authorization/,
   );
 
-  // Verify project-tools.ts registers seal_outline with get/save/patch only (no confirm)
-  const toolsSource = await fs.readFile(path.resolve("src/shells/dsh/project-tools.ts"), "utf8");
-  assert.match(toolsSource, /name:\s*"seal_outline"/);
-  assert.match(toolsSource, /enum:\s*\["get",\s*"save",\s*"patch"\]/);
-  assert.match(toolsSource, /C01–C17/);
+  // Verify built tool definitions expose seal_outline with get/save/patch only (no confirm) and seal_check C01-C17
+  const toolDefs = buildProjectToolDefinitions(
+    {
+      tools: { register: () => () => {} },
+      effect: (fn) => fn(),
+      workingDirectory: { ensure: async () => process.cwd() },
+    },
+    host,
+  );
+  const outlineTool = toolDefs.find((d) => d.name === "seal_outline");
+  assert.ok(outlineTool, "seal_outline tool definition must exist");
+  assert.deepEqual(
+    (outlineTool.parameters.action as { enum: string[] }).enum,
+    ["get", "save", "patch"],
+  );
+  const checkTool = toolDefs.find((d) => d.name === "seal_check");
+  assert.ok(checkTool, "seal_check tool definition must exist");
+  assert.match(
+    (checkTool.parameters.group as { description: string }).description,
+    /C01–C17/,
+  );
 });
 
 test("M42 workbench view models: buildOutlineView, filterOutlineRows ancestor preservation, countOutlineChanges, prompts and C17 reviewItems", () => {

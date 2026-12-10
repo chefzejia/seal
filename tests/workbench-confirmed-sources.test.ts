@@ -10,7 +10,7 @@ import {
   serializeEntry,
 } from "../src/core/kb/index.js";
 import { WorkbenchHost } from "../src/shells/dsh/workbench-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { workflowTemplate } from "./fixtures/workflow-template.js";
 
 test("human confirmation never bypasses deleted, expired, wrong-holder or invalidly signed evidence", async (t) => {

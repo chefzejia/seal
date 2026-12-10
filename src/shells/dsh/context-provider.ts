@@ -65,6 +65,87 @@ function readVaultNameSync(vaultId: string | null | undefined): string | null {
   }
 }
 
+const CANDIDATE_HEADER_BYTES = 2048;
+const CANDIDATE_CACHE_MAX = 512;
+
+interface CandidateProcessedCacheEntry {
+  mtimeNs: bigint;
+  size: bigint;
+  processed: boolean;
+}
+
+const candidateProcessedCache = new Map<string, CandidateProcessedCacheEntry>();
+
+function rememberCandidateProcessed(
+  filePath: string,
+  entry: CandidateProcessedCacheEntry,
+): void {
+  if (candidateProcessedCache.has(filePath)) {
+    candidateProcessedCache.delete(filePath);
+  } else {
+    while (candidateProcessedCache.size >= CANDIDATE_CACHE_MAX) {
+      const oldest = candidateProcessedCache.keys().next().value;
+      if (oldest === undefined) break;
+      candidateProcessedCache.delete(oldest);
+    }
+  }
+  candidateProcessedCache.set(filePath, entry);
+}
+
+function extractClosedFrontmatter(text: string): { closed: boolean; body: string } {
+  const open = /^---\r?\n/.exec(text);
+  if (!open) return { closed: false, body: "" };
+  const afterOpen = text.slice(open[0].length);
+  if (/^---(?:\r?\n|$)/.test(afterOpen)) {
+    return { closed: true, body: "" };
+  }
+  const close = /\r?\n---(?:\r?\n|$)/.exec(afterOpen);
+  if (!close) return { closed: false, body: "" };
+  return { closed: true, body: afterOpen.slice(0, close.index) };
+}
+
+function isCandidateProcessedSync(filePath: string): boolean {
+  const st = fs.statSync(filePath, { bigint: true });
+  const cached = candidateProcessedCache.get(filePath);
+  if (cached && cached.mtimeNs === st.mtimeNs && cached.size === st.size) {
+    rememberCandidateProcessed(filePath, cached);
+    return cached.processed;
+  }
+
+  let headerText = "";
+  let bytesRead = 0;
+  const fd = fs.openSync(filePath, "r");
+  try {
+    const buffer = Buffer.allocUnsafe(CANDIDATE_HEADER_BYTES);
+    while (bytesRead < CANDIDATE_HEADER_BYTES) {
+      const chunk = fs.readSync(
+        fd,
+        buffer,
+        bytesRead,
+        CANDIDATE_HEADER_BYTES - bytesRead,
+        bytesRead,
+      );
+      if (chunk === 0) break;
+      bytesRead += chunk;
+    }
+    headerText = buffer.subarray(0, bytesRead).toString("utf8");
+  } finally {
+    fs.closeSync(fd);
+  }
+
+  let fm = extractClosedFrontmatter(headerText);
+  if (!fm.closed && /^---\r?\n/.test(headerText) && st.size > BigInt(bytesRead)) {
+    fm = extractClosedFrontmatter(fs.readFileSync(filePath, "utf8"));
+  }
+  const processed = fm.closed && /^processed:\s*true\b/m.test(fm.body);
+  rememberCandidateProcessed(filePath, {
+    mtimeNs: st.mtimeNs,
+    size: st.size,
+    processed,
+  });
+  return processed;
+}
+
 function listPendingKbBatchesSync(vaultRoot: string): Array<{ batchId: string; pendingCount: number; totalCount: number }> {
   const inboxDir = path.join(vaultRoot, "inbox");
   try {
@@ -80,8 +161,7 @@ function listPendingKbBatchesSync(vaultRoot: string): Array<{ batchId: string; p
         if (!/^candidate-[a-z0-9-]+\.md$/i.test(file)) continue;
         totalCount++;
         try {
-          const text = fs.readFileSync(path.join(batchDir, file), "utf8");
-          if (!/\nprocessed:\s*true\b/.test(text)) pendingCount++;
+          if (!isCandidateProcessedSync(path.join(batchDir, file))) pendingCount++;
         } catch {
           pendingCount++;
         }

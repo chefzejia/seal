@@ -17,7 +17,7 @@ import { sha256Hex, writeZip } from '../src/core/docx/zip.js';
 import { xmlElements } from '../src/core/docx/xml.js';
 import { KnowledgeBase } from '../src/core/kb/index.js';
 import { NodeHostPort } from '../src/shells/node-host.js';
-import { runProject } from '../src/shells/cli/project-v2.js';
+import { runProject } from '../src/shells/cli/project.js';
 import { SEAL_BID_SKILL } from '../src/shells/dsh/seal-bid-skill.js';
 
 const encode = (value: string) => new TextEncoder().encode(value);

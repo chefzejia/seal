@@ -21,7 +21,7 @@ import {
 } from "../src/core/docx/typography.js";
 import { sha256Hex, writeZip } from "../src/core/docx/zip.js";
 import { KnowledgeBase } from "../src/core/kb/index.js";
-import { readProjectSnapshot, readTypographyState, runProject } from "../src/shells/cli/project-v2.js";
+import { readProjectSnapshot, readTypographyState, runProject } from "../src/shells/cli/project.js";
 import { WorkbenchHost, registerWorkbenchRoutes } from "../src/shells/dsh/workbench-host.js";
 import { NodeHostPort } from "../src/shells/node-host.js";
 import { buildTypographySummary, formatPtSize } from "../src/workbench/typography.js";

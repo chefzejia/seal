@@ -5,7 +5,7 @@ import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { NodeHostPort } from "../src/shells/node-host.js";
 import { WorkbenchHost } from "../src/shells/dsh/workbench-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { packageDocument, paragraph } from "./fixtures/layout-matrix.js";
 import { validatePackageStructure } from "../src/core/docx/package-structure.js";
 import {

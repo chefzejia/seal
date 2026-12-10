@@ -8,7 +8,7 @@ import {
   WorkbenchHost,
   registerWorkbenchRoutes,
 } from "../src/shells/dsh/workbench-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { workflowTemplate } from "./fixtures/workflow-template.js";
 
 test("owner workbench preflights a whole batch and rejects stale versions without partial persistence", async (t) => {

@@ -6,7 +6,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { randomUUID } from "node:crypto";
 import { NodeHostPort } from "../src/shells/node-host.js";
-import { runProject } from "../src/shells/cli/project-v2.js";
+import { runProject } from "../src/shells/cli/project.js";
 import { checkDraft } from "../src/core/bid/check.js";
 import { markCoverage } from "../src/core/bid/human-review.js";
 import { sealLedger } from "../src/core/bid/ledger-integrity.js";
