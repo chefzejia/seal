@@ -1,6 +1,6 @@
 # 架构总纲
 
-本文是 Seal 分层、模块、数据流与数据所有权的总纲。产品定义见 [PRODUCT.md](PRODUCT.md)，协作角色见 [ROLES.md](ROLES.md)，执行队列见 [TASKS.md](TASKS.md)。
+本文是 Seal 分层、模块、数据流与数据所有权的总纲。产品定义见 [PRODUCT.md](PRODUCT.md)，端到端验收基线见 [FEATURES.md](FEATURES.md)，执行队列见 [TASKS.md](TASKS.md)。
 
 ## 一、三层单向架构
 
@@ -23,6 +23,16 @@
 | `src/shells/dsh` | DSH 插件：工具、skill、命令、Host 服务、客户端 | [4-dsh-plugin-and-workbench.md](subsystems/4-dsh-plugin-and-workbench.md) |
 | `src/shells/cli` | 与 Agent 工具对应的命令行入口，供开发与测试使用；不提供人工确认与定稿 | [4-dsh-plugin-and-workbench.md](subsystems/4-dsh-plugin-and-workbench.md) |
 
+### 核心原语（Core Primitives）
+
+| 原语 | 所在层 | 职责与组合方式 |
+| :--- | :--- | :--- |
+| **`WordPackage` 与编辑原语** | `src/core/docx` | 按 `p:N` / `t:N/r:I/c:J` 地址读取与原子批量改写 `.docx`，统一经过包合法性校验、独立基准差异比较、唯一 `layoutBox` 版面几何与定稿清理 |
+| **`SealRange`** | `src/core/docx` | 文档内隐藏书签（`_Seal_P_` 待定、`_Seal_F_` 事实引用、`_Seal_C_` 原文照搬回执），身份随文字和绘制对象移动，不依赖脆弱偏移量追踪 |
+| **`KnowledgeBase`** | `src/core/kb` | 主体档案、证据记录、写作素材与策略元数据（`inclusion` / `reuseMode` / `applyWhen`）；多格式只读入库拆包为候选，按截标日执行效期、主体与原件体检 |
+| **`BidLedger` 与定稿闸门** | `src/core/bid` | 项目台账、项目外权威锚点（`ledgers/<hash>.json`）、HMAC 授权签名与指纹失效、两阶段编制大纲，以及确定性检查目录 `C01–C17` |
+| **`HostPort`** | `src/core/host.ts` | 唯一由壳层注入内核的宿主能力契约，隔离文件系统、子进程、图像解码、内置 PDFium 与可选 LibreOffice 渲染/转换 |
+
 ## 三、端到端数据流
 
 ```text
@@ -40,17 +50,20 @@ Agent ──seal_doc_edit（编辑原语 + 事实引用）──▶ draft/<分�
                                         │
                               seal_check（Agent 自查；审阅栏展示）
                                         ▼
-人（工作台：确认待定、接受改动、过目跳过的空白）──▶ ledger.json ──定稿闸门──▶ final/<分册>.docx
+人（工作台：确认待定、接受改动、确认「AI 建议留空」）──▶ ledger.json ──定稿闸门──▶ final/<分册>.docx
 ```
 
-## 四、数据所有权
+## 四、数据所有权（Truth / Derived / Cache）
 
-| 路径 | 内容 | 唯一写入者 | 可否删除重建 |
+| 级别 | 路径 / 载体 | 内容与唯一写入者 | 可否删除重建 / 失效机制 |
 | :--- | :--- | :--- | :--- |
-| 用户原件（招标文件、母本、扫描件） | 原始资料 | 无，100% 只读 | 否 |
-| `~/.seal/vaults/<vaultId>/` | 企业知识库 | `src/core/kb`（经 Agent 工具或工作台调用） | 否 |
-| `~/.seal/projects/<projectId>/` | 一次投标的项目目录，同时是该 AI 会话的工作目录 | `src/core/bid` 与 `src/core/docx` | 草稿、基准稿与台账否；`review/`、`final/` 可由草稿与台账重新生成 |
-| `.tmp/` | 测试沙盒、评测语料、验收证据、`.tmp/worktrees/` | Router / Worker / Tester | 是 |
+| **Truth** | 用户原件（招标文件、母本、扫描件） | 原始资料；无写入者，100% 只读 | 否 |
+| **Truth** | `~/.seal/vaults/<vaultId>/` | 企业知识库（`vault.json`、`subject.md`、`records/`、`materials/`、`files/`、`inbox/`、`log.jsonl`）；唯一写入者 `src/core/kb` | 否 |
+| **Truth** | `~/.seal/projects/<projectId>/`（核心产物） | `seal-project.json`、`tender/`、`materials/`、`outline.json`、`typography.json`、`requirements.json`、`draft/<分册>.base.docx`、`draft/<分册>.docx`、`ledger.json`；写入者 `src/core/bid` 与 `src/core/docx` | 否 |
+| **Truth** | `~/.seal/ledgers/<hash>.json` 与 `~/.seal/keys/` | 项目外权威台账锚点与 `authorization.key`；写入者宿主服务（仅 owner / 授权路径写） | 否（权威锚点丢失将阻断 C15） |
+| **Derived** | `~/.seal/projects/<projectId>/`（派生产物） | `review/`（检查报告与渲染预览）、`final/<分册>.docx`（定稿产物）、`ui-binding.json`（工作台会话绑定） | 是（可从草稿、台账与宿主重算或重新绑定） |
+| **Derived** | `.tmp/` | 测试沙盒、评测语料、临时运行目录；写入者测试与验收沙盒 | 是 |
+| **Cache** | 进程内内存缓存 | `readProjectSnapshot` LRU 缓存（`src/shells/project-service.ts`，上限 8 项）、`validatedImageCache`（`src/shells/node-host.ts`） | 是；分别按 `computeProjectStamp` 摘要及读写锁写边界、`mime + sha256` 自动失效 |
 
 环境变量 `SEAL_HOME` 覆盖 `~/.seal`。测试必须把它指向 `.tmp/` 下的临时目录，不得读写真实的 `~/.seal`。
 
@@ -61,8 +74,8 @@ Agent ──seal_doc_edit（编辑原语 + 事实引用）──▶ draft/<分�
 3. **差异报告只比较基准稿与草稿，不读取编辑记录，也不使用识别规则。** “填空”与“改写原文”只按被替换的原文是否全是空位字符区分；编辑执行与检查相互独立，不能共用同一个误判来互相证明；人在 Word 里改过的草稿同样能查。
 4. **事实优先引用，只对敏感项与未核实引用标黄。** `{{subject.creditCode}}` 等引用由 Seal 解析为值并记录来源；核心商业敏感参数（报价、工期交期、质保）、Agent 显式声明待定项，以及引用了未核实/未知效期/未知主体知识库资料的填写自动待定；常规非敏感内容填充与自拟正文信任 AI 整合与生成，默认白底呈现。
 5. **主体检查针对全文的封闭集合**（禁用关联企业名称、统一社会信用代码的格式与校验位），不再推断哪个格子是“主体位”。
-6. **流程知识写进随插件发布的 `seal-bid` skill，代码只提供能力与检查。** 提升 Agent 表现优先改 skill 与工具描述，并用多份真实招标文件评测，而不是增加识别规则。
-7. **授权类操作只由人执行（单用户桌面三层信任模型）。** 确认待定、接受原文改动、过目跳过、核实资料、覆盖标记与定稿导出只在工作台提供，其余操作由工作台与 Agent 工具共用同一个 Host 实现。在当前单 OS 用户桌面宿主（DSH `0.2.2-rc.5`）下，防越权由三层明确边界组成：
+6. **流程知识写进随插件发布的 skill 与动态系统上下文，代码只提供能力与检查。** 随包注册 `seal-bid`（编标双阶段操作手册）与 `seal-kb`（知识库建库与整理手册），并通过 DSH `ctx.systemPrompt` 在每轮组装时注入静态工作区边界 `seal:workspace` 与动态阶段上下文 `seal:project-state`；提升 Agent 表现优先改 skill、运行时提示与工具描述，并用多份真实招标文件评测，而不是增加识别规则。
+7. **授权类操作只由人执行（单用户桌面三层信任模型）。** 确认待定、接受原文改动、确认「AI 建议留空」（同意留空）、核实资料、覆盖标记与定稿导出只在工作台提供，其余操作由工作台与 Agent 工具共用同一个 Host 实现。在当前单 OS 用户桌面宿主（DSH `0.2.2-rc.5`）下，防越权由三层明确边界组成：
    - **接口隔离**：Agent 工具与 CLI 不暴露授权/核实/定稿入口；工作台变更只走宿主 owner 认证的精确 Host 路由（`peer.principal.kind === 'owner'`）。
    - **项目外写隔离与权威锚点（主防篡改边界）**：在 DSH 推荐的 `workspace-write` 模式下，宿主沙盒（`SandboxedFileSystem` + OS 写隔离）允许读但禁止写会话工作目录（`SEAL_HOME/projects/<id>/`）之外的路径。权威台账快照保存在项目外的 `SEAL_HOME/ledgers/<hash>.json`，知识库与核实记录保存在项目外的 `SEAL_HOME/vaults/`。即使同用户 Agent 读到项目外文件（包括 `SEAL_HOME/keys/authorization.key`）并试图重签篡改项目内的 `ledger.json`，因无法改写项目外锚点与知识库目录，`resolveLedger()` 仍会丢弃伪造、恢复权威快照并以 C15 阻断定稿。
    - **HMAC 与内容指纹**：检测普通误改与未经授权的项目内变更，并在内容、知识库或截标日变化时使旧确认自动失效。

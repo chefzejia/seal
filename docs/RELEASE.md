@@ -8,7 +8,7 @@
 
 ## 一、面向 Office 用户的安装指南（macOS / Windows / Linux）
 
-Seal 现已内置 MIT 协议的 **PDFium WASM** 引擎，**无需安装或配置 Poppler**；打开工作台即可直接编辑 `.docx`、导入 PDF/扫描件入库及执行全部 C01–C16 确定性检查。
+Seal 现已内置 MIT 协议的 **PDFium WASM** 引擎，**无需安装或配置 Poppler**；打开工作台即可直接编辑 `.docx`、导入 PDF/扫描件入库及执行全部 C01–C17 确定性检查。
 
 ### 方式 1（推荐）：在 DSH 插件市场直接添加 Seal 官方索引
 
